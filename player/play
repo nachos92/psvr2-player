@@ -4,7 +4,17 @@
 # macOS considers the terminal "responsible" and requests permissions on its behalf.
 # The application log is streamed here as well: without a terminal on stdout
 # the player writes it to ~/Library/Logs/PSVR2Player.log (see main.swift).
-cd "$(dirname "$0")"
+
+typeset -a resolved_args
+for arg in "$@"; do
+	if [[ "$arg" != -* && "$arg" != http://* && "$arg" != https://* && -e "$arg" ]]; then
+		resolved_args+=("${arg:A}")
+	else
+		resolved_args+=("$arg")
+	fi
+done
+
+cd "$(dirname "$0")" || exit 1
 
 APP="$PWD/PSVR2Player.app"
 BIN="$APP/Contents/MacOS/psvr2player"
@@ -15,8 +25,18 @@ if [[ ! -x "$BIN" ]]; then
 	exit 1
 fi
 
-: > "$LOG"
-open -a "$APP" --args "$@" || exit 1
+already_running=0
+if pgrep -x psvr2player >/dev/null 2>&1; then
+	already_running=1
+else
+	: > "$LOG"
+fi
+
+open -a "$APP" --args "${resolved_args[@]}" || exit 1
+
+if (( already_running )); then
+	exit 0
+fi
 
 # Show the log while the application is running (-F: the player truncates
 # the file on startup)
@@ -24,7 +44,10 @@ tail -F "$LOG" 2>/dev/null &
 TAIL_PID=$!
 trap 'kill $TAIL_PID 2>/dev/null' EXIT INT TERM
 
-sleep 1
-while pgrep -qf "PSVR2Player.app/Contents/MacOS/psvr2player"; do
+for _ in {1..20}; do
+	pgrep -x psvr2player >/dev/null 2>&1 && break
+	sleep 0.25
+done
+while pgrep -x psvr2player >/dev/null 2>&1; do
 	sleep 1
 done

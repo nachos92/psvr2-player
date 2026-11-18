@@ -26,9 +26,8 @@
 /* Camera frame header ('V','I'), followed by two BC4 planes */
 #define CAMERA_HEADER_BYTES 256
 
-/* SLAM poses arrive at ~60 Hz. No pose for this long means the stream is dead
- * (USB unplugged, read thread exited) — the pose is reported as invalid
- * instead of freezing on the last one forever */
+/* SLAM/status packets arrive at ~60 Hz / 1 kHz. No packet for this long means
+ * the stream is dead (USB unplugged, read thread exited). */
 #define POSE_STALE_S 0.5
 
 #define GYRO_SCALE (2000.0f / 32767.0f)
@@ -73,10 +72,14 @@ struct sie_ctrl_pkt {
 };
 #pragma pack(pop)
 
+/* Serializes all lifecycle & USB control operations (start/stop/restart/camera/brightness/calib). */
+static pthread_mutex_t g_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
 static libusb_context *g_ctx;
 static libusb_device_handle *g_dev;
 static pthread_t g_slam_thread, g_status_thread;
 static int g_slam_thread_started, g_status_thread_started;
+static int g_status_claimed, g_slam_claimed;
+
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_running;
 /* A read thread exited on a USB error (cable unplugged): the session is dead
@@ -88,6 +91,7 @@ static int g_quiet_start;
  * be set up (seen after a cable replug) */
 static int g_claim_failures;
 static _Atomic int g_reset_in_flight;
+
 static int g_have_pose;
 static float g_quat[4];
 static float g_pos[3];
@@ -95,6 +99,7 @@ static float g_gyro[3];
 static double g_slam_time;
 static uint32_t g_slam_vts;
 static double g_imu_time;
+static double g_status_time;
 static int g_proximity;
 static int g_function_button;
 static int g_ipd_mm = 63;
@@ -103,6 +108,8 @@ static int g_ipd_mm = 63;
  * pose and IMU reads under the shared g_lock */
 static pthread_mutex_t g_camera_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_camera_thread;
+static int g_camera_thread_started;
+static int g_camera_claimed;
 static _Atomic int g_camera_running;
 static unsigned char *g_camera_frame; /* two BC4 planes back to back */
 static int g_camera_seq;              /* grows with every received frame */
@@ -118,6 +125,7 @@ struct imu_sample {
 static struct imu_sample g_imu_ring[IMU_RING_SIZE];
 static int g_imu_head; /* index of the next write */
 static int g_imu_count;
+static int g_imu_has_last_vts;
 static uint32_t g_imu_last_raw_vts;
 
 /* Quaternions in w,x,y,z order */
@@ -164,7 +172,33 @@ static double monotonic_s(void)
 /* Call with g_lock held */
 static int pose_valid(void)
 {
-	return g_have_pose && monotonic_s() - g_slam_time < POSE_STALE_S;
+	return g_have_pose && (monotonic_s() - g_slam_time) < POSE_STALE_S;
+}
+
+/* Call with g_lock held */
+static int status_valid(void)
+{
+	return g_status_time > 0.0 && (monotonic_s() - g_status_time) < POSE_STALE_S;
+}
+
+static void cleanup_device_locked(void)
+{
+	if (g_dev != NULL) {
+		if (g_slam_claimed) {
+			libusb_release_interface(g_dev, SLAM_INTERFACE);
+			g_slam_claimed = 0;
+		}
+		if (g_status_claimed) {
+			libusb_release_interface(g_dev, STATUS_INTERFACE);
+			g_status_claimed = 0;
+		}
+		libusb_close(g_dev);
+		g_dev = NULL;
+	}
+	if (g_ctx != NULL) {
+		libusb_exit(g_ctx);
+		g_ctx = NULL;
+	}
 }
 
 static void *slam_thread_fn(void *arg)
@@ -172,16 +206,16 @@ static void *slam_thread_fn(void *arg)
 	(void)arg;
 	uint8_t buf[1024];
 
-	while (g_running) {
+	while (atomic_load(&g_running)) {
 		int transferred = 0;
 		int ret = libusb_bulk_transfer(g_dev, SLAM_ENDPOINT, buf, sizeof(buf), &transferred, 500);
 		if (ret == LIBUSB_ERROR_TIMEOUT) {
 			continue;
 		}
 		if (ret != 0) {
-			if (g_running) {
+			if (atomic_load(&g_running)) {
 				fprintf(stderr, "psvr2: slam read error: %s\n", libusb_error_name(ret));
-				g_link_lost = 1;
+				atomic_store(&g_link_lost, 1);
 			}
 			break;
 		}
@@ -191,6 +225,11 @@ static void *slam_thread_fn(void *arg)
 
 		struct slam_usb_record rec;
 		memcpy(&rec, buf, sizeof(rec));
+		if (!isfinite(rec.orient[0]) || !isfinite(rec.orient[1]) ||
+		    !isfinite(rec.orient[2]) || !isfinite(rec.orient[3]) ||
+		    !isfinite(rec.pos[0]) || !isfinite(rec.pos[1]) || !isfinite(rec.pos[2])) {
+			continue;
+		}
 
 		pthread_mutex_lock(&g_lock);
 		/* Quaternion continuity: pick the closer of q/-q */
@@ -214,44 +253,48 @@ static void *status_thread_fn(void *arg)
 	(void)arg;
 	uint8_t buf[1024];
 
-	while (g_running) {
+	while (atomic_load(&g_running)) {
 		int transferred = 0;
 		int ret = libusb_interrupt_transfer(g_dev, STATUS_ENDPOINT, buf, sizeof(buf), &transferred, 500);
 		if (ret == LIBUSB_ERROR_TIMEOUT) {
 			continue;
 		}
 		if (ret != 0) {
-			if (g_running) {
+			if (atomic_load(&g_running)) {
 				fprintf(stderr, "psvr2: status read error: %s\n", libusb_error_name(ret));
-				g_link_lost = 1;
+				atomic_store(&g_link_lost, 1);
 			}
 			break;
 		}
 		if (transferred < (int)sizeof(struct status_record_hdr)) {
 			continue;
 		}
-		struct status_record_hdr *hdr = (struct status_record_hdr *)buf;
+		struct status_record_hdr hdr;
+		memcpy(&hdr, buf, sizeof(hdr));
 
-		int n_imu = (transferred - (int)sizeof(*hdr)) / (int)sizeof(struct imu_usb_record);
+		size_t n_imu = ((size_t)transferred - sizeof(hdr)) / sizeof(struct imu_usb_record);
 
 		pthread_mutex_lock(&g_lock);
-		g_proximity = hdr->prox_sensor_flag;
-		g_function_button = hdr->function_button;
-		g_ipd_mm = hdr->ipd_dial_mm;
-		for (int i = 0; i < n_imu; i++) {
+		g_proximity = hdr.prox_sensor_flag;
+		g_function_button = hdr.function_button;
+		g_ipd_mm = hdr.ipd_dial_mm;
+		g_status_time = monotonic_s();
+		for (size_t i = 0; i < n_imu; i++) {
 			struct imu_usb_record imu;
-			memcpy(&imu, buf + sizeof(*hdr) + i * sizeof(imu), sizeof(imu));
+			memcpy(&imu, buf + sizeof(hdr) + i * sizeof(imu), sizeof(imu));
 
 			/* Axis mapping as in Monado process_imu_record */
 			/* Samples come at exactly 2000 Hz (imu_ts_us steps by 500), but
 			 * vts_us ticks once per millisecond: two consecutive samples
 			 * carry the same value. The second of the pair is 500 us later */
 			struct imu_sample *s = &g_imu_ring[g_imu_head];
-			s->vts_us = imu.vts_us + (imu.vts_us == g_imu_last_raw_vts ? 500 : 0);
+			uint32_t offset = (g_imu_has_last_vts && imu.vts_us == g_imu_last_raw_vts) ? 500U : 0U;
+			s->vts_us = imu.vts_us + offset;
 			g_imu_last_raw_vts = imu.vts_us;
-			s->gyro[0] = -DEG_TO_RAD(imu.gyro[1] * GYRO_SCALE);
-			s->gyro[1] = DEG_TO_RAD(imu.gyro[2] * GYRO_SCALE);
-			s->gyro[2] = -DEG_TO_RAD(imu.gyro[0] * GYRO_SCALE);
+			g_imu_has_last_vts = 1;
+			s->gyro[0] = -DEG_TO_RAD((float)imu.gyro[1] * GYRO_SCALE);
+			s->gyro[1] = DEG_TO_RAD((float)imu.gyro[2] * GYRO_SCALE);
+			s->gyro[2] = -DEG_TO_RAD((float)imu.gyro[0] * GYRO_SCALE);
 			memcpy(g_gyro, s->gyro, sizeof(g_gyro));
 
 			g_imu_head = (g_imu_head + 1) % IMU_RING_SIZE;
@@ -270,16 +313,18 @@ static void *status_thread_fn(void *arg)
 static int get_control(uint16_t report_id, uint8_t subcmd, uint8_t *out, uint32_t size)
 {
 	struct sie_ctrl_pkt pkt = {0};
-	if (!out || size > sizeof(pkt.data)) {
+	if (g_dev == NULL || out == NULL || size > sizeof(pkt.data)) {
 		return LIBUSB_ERROR_INVALID_PARAM;
 	}
 	pkt.report_id = report_id;
 	pkt.subcmd = subcmd;
 	pkt.len = size;
 
-	int ret = libusb_control_transfer(g_dev,
-	    LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_ENDPOINT | LIBUSB_ENDPOINT_IN,
-	    0x1, report_id, 0x0, (unsigned char *)&pkt, size + 8, 1000);
+	uint8_t req_type = (uint8_t)LIBUSB_REQUEST_TYPE_VENDOR |
+	                   (uint8_t)LIBUSB_RECIPIENT_ENDPOINT |
+	                   (uint8_t)LIBUSB_ENDPOINT_IN;
+	int ret = libusb_control_transfer(g_dev, req_type, 0x1, report_id, 0x0,
+	                                  (unsigned char *)&pkt, (uint16_t)(size + 8), 1000);
 	if (ret < 0) {
 		return ret;
 	}
@@ -293,7 +338,7 @@ static int get_control(uint16_t report_id, uint8_t subcmd, uint8_t *out, uint32_
 static int send_control(uint16_t report_id, uint8_t subcmd, const uint8_t *data, uint32_t len)
 {
 	struct sie_ctrl_pkt pkt = {0};
-	if ((!data && len > 0) || len > sizeof(pkt.data)) {
+	if (g_dev == NULL || (data == NULL && len > 0) || len > sizeof(pkt.data)) {
 		return LIBUSB_ERROR_INVALID_PARAM;
 	}
 	pkt.report_id = report_id;
@@ -303,9 +348,10 @@ static int send_control(uint16_t report_id, uint8_t subcmd, const uint8_t *data,
 		memcpy(pkt.data, data, len);
 	}
 
-	int ret = libusb_control_transfer(g_dev,
-	    LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_ENDPOINT,
-	    0x9, report_id, 0x0, (unsigned char *)&pkt, len + 8, 1000);
+	uint8_t req_type = (uint8_t)LIBUSB_REQUEST_TYPE_VENDOR |
+	                   (uint8_t)LIBUSB_RECIPIENT_ENDPOINT;
+	int ret = libusb_control_transfer(g_dev, req_type, 0x9, report_id, 0x0,
+	                                  (unsigned char *)&pkt, (uint16_t)(len + 8), 1000);
 	return ret < 0 ? ret : 0;
 }
 
@@ -313,8 +359,7 @@ static int send_control(uint16_t report_id, uint8_t subcmd, const uint8_t *data,
  * can't find the status interface's alt setting (SetAlternateInterface ->
  * kIOReturnNotFound). Retrying never cures it; a re-enumeration does. libusb
  * waits up to 10 s inside libusb_reset_device, so the reset gets its own
- * thread, context and handle — start attempts go on meanwhile and succeed as
- * soon as the device is back. */
+ * thread, context and handle — start attempts pause until the reset completes. */
 static void *reset_thread_fn(void *arg)
 {
 	(void)arg;
@@ -330,45 +375,56 @@ static void *reset_thread_fn(void *arg)
 		}
 		libusb_exit(ctx);
 	}
-	g_reset_in_flight = 0;
+	atomic_store(&g_reset_in_flight, 0);
 	return NULL;
 }
 
 static void request_device_reset(void)
 {
-	if (g_reset_in_flight) {
+	if (atomic_exchange(&g_reset_in_flight, 1) != 0) {
 		return;
 	}
-	g_reset_in_flight = 1;
 	fprintf(stderr, "psvr2: requesting a device re-enumeration\n");
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, reset_thread_fn, NULL) == 0) {
 		pthread_detach(thread);
 	} else {
-		g_reset_in_flight = 0;
+		atomic_store(&g_reset_in_flight, 0);
 	}
 }
 
 int psvr2_set_brightness(float brightness)
 {
+	pthread_mutex_lock(&g_lifecycle_lock);
 	if (g_dev == NULL) {
+		pthread_mutex_unlock(&g_lifecycle_lock);
 		return -1;
 	}
 	if (brightness < 0.0f) brightness = 0.0f;
 	if (brightness > 1.0f) brightness = 1.0f;
 	uint8_t b = (uint8_t)(brightness * 31.0f);
-	return send_control(0x12, 1, &b, 1);
+	int ret = send_control(0x12, 1, &b, 1);
+	pthread_mutex_unlock(&g_lifecycle_lock);
+	return ret < 0 ? -1 : 0;
 }
 
 int psvr2_get_distortion_calibration(float out[8])
 {
+	if (out == NULL) {
+		return -1;
+	}
 	memset(out, 0, 8 * sizeof(float));
+
+	pthread_mutex_lock(&g_lifecycle_lock);
 	if (g_dev == NULL) {
+		pthread_mutex_unlock(&g_lifecycle_lock);
 		return -1;
 	}
 
 	uint8_t buf[0x100];
-	if (get_control(0x8f, 1, buf, sizeof(buf)) != 0) {
+	int ret = get_control(0x8f, 1, buf, sizeof(buf));
+	pthread_mutex_unlock(&g_lifecycle_lock);
+	if (ret != 0) {
 		return -1;
 	}
 
@@ -380,7 +436,15 @@ int psvr2_get_distortion_calibration(float out[8])
 	if (version < 4) {
 		out[0] = -0.09919293f;
 		out[2] = 0.09919293f;
+		out[4] = 1.0f;
+		out[6] = 1.0f;
 	} else {
+		for (int i = 0; i < 7; i++) {
+			if (!isfinite(p[i])) {
+				memset(out, 0, 8 * sizeof(float));
+				return -1;
+			}
+		}
 		out[0] = (((-p[0] - p[6]) * 29.9f + 14.95f) / 1000.0f - 3.22f) / 32.46199f;
 		out[1] = (((-p[1] * 29.9f) + 14.95f) / 1000.0f) / 32.46199f;
 		out[2] = (((p[6] - p[2]) * 29.9f + 14.95f) / 1000.0f + 3.22f) / 32.46199f;
@@ -397,10 +461,13 @@ int psvr2_get_distortion_calibration(float out[8])
 	return 0;
 }
 
-int psvr2_start(void)
+static int psvr2_start_locked(void)
 {
-	if (g_running) {
+	if (atomic_load(&g_running)) {
 		return 0;
+	}
+	if (atomic_load(&g_reset_in_flight)) {
+		return -1;
 	}
 
 	int ret = libusb_init(&g_ctx);
@@ -419,8 +486,7 @@ int psvr2_start(void)
 		if (!g_quiet_start) {
 			fprintf(stderr, "psvr2: device %04x:%04x not found\n", PSVR2_VID, PSVR2_PID);
 		}
-		libusb_exit(g_ctx);
-		g_ctx = NULL;
+		cleanup_device_locked();
 		return -1;
 	}
 
@@ -430,25 +496,25 @@ int psvr2_start(void)
 	const char *step = "claim status interface";
 	ret = libusb_claim_interface(g_dev, STATUS_INTERFACE);
 	if (ret == 0) {
+		g_status_claimed = 1;
 		step = "set status alt setting";
 		ret = libusb_set_interface_alt_setting(g_dev, STATUS_INTERFACE, 1);
 	}
 	if (ret == 0) {
 		step = "claim SLAM interface";
 		ret = libusb_claim_interface(g_dev, SLAM_INTERFACE);
+		if (ret == 0) {
+			g_slam_claimed = 1;
+		}
 	}
 	if (ret != 0) {
 		g_claim_failures++;
 		fprintf(stderr, "psvr2: failed to %s: %s (configuration %d, attempt %d)\n",
 		        step, libusb_error_name(ret), config, g_claim_failures);
-		libusb_close(g_dev);
-		g_dev = NULL;
-		libusb_exit(g_ctx);
-		g_ctx = NULL;
-		/* The device is there but unusable — see reset_thread_fn. Only when
-		 * reconnecting: at a cold launch a claim failure means another
-		 * program holds the headset */
-		if (g_quiet_start) {
+		cleanup_device_locked();
+		/* The device is there but unusable — see reset_thread_fn. Trigger
+		 * re-enumeration on reconnect or repeated LIBUSB_ERROR_OTHER failures. */
+		if (g_quiet_start || (ret == LIBUSB_ERROR_OTHER && g_claim_failures >= 2)) {
 			request_device_reset();
 		}
 		return -1;
@@ -457,175 +523,41 @@ int psvr2_start(void)
 	g_claim_failures = 0;
 	pthread_mutex_lock(&g_lock);
 	g_have_pose = 0;
+	memset(g_quat, 0, sizeof(g_quat));
+	memset(g_pos, 0, sizeof(g_pos));
+	memset(g_gyro, 0, sizeof(g_gyro));
+	g_slam_time = 0.0;
+	g_slam_vts = 0;
+	g_imu_time = 0.0;
+	g_status_time = 0.0;
+	g_proximity = 0;
+	g_function_button = 0;
+	g_ipd_mm = 63;
 	g_imu_head = 0;
 	g_imu_count = 0; /* samples of the previous session are on a dead timeline */
+	g_imu_has_last_vts = 0;
+	g_imu_last_raw_vts = 0;
 	pthread_mutex_unlock(&g_lock);
-	g_link_lost = 0;
-	g_running = 1;
+
+	atomic_store(&g_link_lost, 0);
+	atomic_store(&g_running, 1);
 	g_slam_thread_started = 0;
 	g_status_thread_started = 0;
 	if (pthread_create(&g_slam_thread, NULL, slam_thread_fn, NULL) != 0) {
-		g_running = 0;
-		libusb_release_interface(g_dev, SLAM_INTERFACE);
-		libusb_release_interface(g_dev, STATUS_INTERFACE);
-		libusb_close(g_dev);
-		g_dev = NULL;
-		libusb_exit(g_ctx);
-		g_ctx = NULL;
+		atomic_store(&g_running, 0);
+		cleanup_device_locked();
 		return -1;
 	}
 	g_slam_thread_started = 1;
 	if (pthread_create(&g_status_thread, NULL, status_thread_fn, NULL) != 0) {
-		g_running = 0;
+		atomic_store(&g_running, 0);
 		pthread_join(g_slam_thread, NULL);
 		g_slam_thread_started = 0;
-		libusb_release_interface(g_dev, SLAM_INTERFACE);
-		libusb_release_interface(g_dev, STATUS_INTERFACE);
-		libusb_close(g_dev);
-		g_dev = NULL;
-		libusb_exit(g_ctx);
-		g_ctx = NULL;
+		cleanup_device_locked();
 		return -1;
 	}
 	g_status_thread_started = 1;
 	return 0;
-}
-
-void psvr2_stop(void)
-{
-	if (!g_running) {
-		return;
-	}
-	/* The camera thread uses g_dev — shut it down before closing the device,
-	 * also powering off the headset cameras */
-	psvr2_camera_stop();
-	g_running = 0;
-	if (g_slam_thread_started) {
-		pthread_join(g_slam_thread, NULL);
-		g_slam_thread_started = 0;
-	}
-	if (g_status_thread_started) {
-		pthread_join(g_status_thread, NULL);
-		g_status_thread_started = 0;
-	}
-	libusb_release_interface(g_dev, SLAM_INTERFACE);
-	libusb_release_interface(g_dev, STATUS_INTERFACE);
-	libusb_close(g_dev);
-	g_dev = NULL;
-	libusb_exit(g_ctx);
-	g_ctx = NULL;
-}
-
-int psvr2_link_lost(void)
-{
-	return !g_running || g_link_lost;
-}
-
-int psvr2_restart(void)
-{
-	psvr2_stop();
-	g_quiet_start = 1;
-	int ret = psvr2_start();
-	g_quiet_start = 0;
-	return ret;
-}
-
-int psvr2_connected(void)
-{
-	pthread_mutex_lock(&g_lock);
-	int valid = pose_valid();
-	pthread_mutex_unlock(&g_lock);
-	return g_running && valid;
-}
-
-int psvr2_get_pose(float quat_wxyz[4], float pos_xyz[3])
-{
-	pthread_mutex_lock(&g_lock);
-	memcpy(quat_wxyz, g_quat, sizeof(g_quat));
-	memcpy(pos_xyz, g_pos, sizeof(g_pos));
-	int have = pose_valid();
-	pthread_mutex_unlock(&g_lock);
-	return have;
-}
-
-int psvr2_get_status(int *proximity, int *ipd_mm)
-{
-	pthread_mutex_lock(&g_lock);
-	*proximity = g_proximity;
-	*ipd_mm = g_ipd_mm;
-	pthread_mutex_unlock(&g_lock);
-	return 0;
-}
-
-int psvr2_get_motion(float gyro_radps[3], double *slam_age_s)
-{
-	pthread_mutex_lock(&g_lock);
-	memcpy(gyro_radps, g_gyro, sizeof(g_gyro));
-	*slam_age_s = g_have_pose ? monotonic_s() - g_slam_time : 0.0;
-	int have = pose_valid();
-	pthread_mutex_unlock(&g_lock);
-	return have;
-}
-
-int psvr2_get_predicted_quat(float lookahead_s, float out_wxyz[4])
-{
-	pthread_mutex_lock(&g_lock);
-	if (!pose_valid()) {
-		pthread_mutex_unlock(&g_lock);
-		return 0;
-	}
-
-	/* Integrate IMU samples newer than the SLAM pose (shared VTS timescale, us).
-	 * Unsigned subtraction handles counter wraparound correctly. */
-	float delta[4] = {1, 0, 0, 0};
-	int idx = (g_imu_head - g_imu_count + IMU_RING_SIZE) % IMU_RING_SIZE;
-	for (int n = 0; n < g_imu_count; n++) {
-		struct imu_sample *s = &g_imu_ring[idx];
-		idx = (idx + 1) % IMU_RING_SIZE;
-		/* A sample covers the IMU_DT before its timestamp; the first one
-		 * after the pose only counts from the pose time on. Without this the
-		 * start of the integration snaps to sample boundaries and the
-		 * prediction jitters with every new SLAM pose while the head turns */
-		int32_t since_pose_us = (int32_t)(s->vts_us - g_slam_vts);
-		if (since_pose_us <= 0) {
-			continue;
-		}
-		float dt = since_pose_us < 500 ? (float)since_pose_us * 1e-6f : IMU_DT;
-		float dq[4];
-		quat_from_gyro(s->gyro, dt, dq);
-		quat_mul(delta, dq, delta);
-	}
-
-	/* Remainder: from the last IMU sample to the current frame + lookahead */
-	double tail = monotonic_s() - g_imu_time + (double)lookahead_s;
-	if (tail < 0.0) tail = 0.0;
-	if (tail > 0.1) tail = 0.1;
-	float dq[4];
-	quat_from_gyro(g_gyro, (float)tail, dq);
-	quat_mul(delta, dq, delta);
-
-	/* The delta is integrated in Monado-mapped axes — bring the SLAM quaternion
-	 * into the same axes (as in process_slam_record) before multiplying */
-	float mapped[4] = {g_quat[0], -g_quat[2], -g_quat[1], g_quat[3]};
-	quat_mul(mapped, delta, out_wxyz);
-
-	float len = sqrtf(out_wxyz[0] * out_wxyz[0] + out_wxyz[1] * out_wxyz[1] +
-	                  out_wxyz[2] * out_wxyz[2] + out_wxyz[3] * out_wxyz[3]);
-	if (len > 1e-6f) {
-		for (int i = 0; i < 4; i++) {
-			out_wxyz[i] /= len;
-		}
-	}
-	pthread_mutex_unlock(&g_lock);
-	return 1;
-}
-
-int psvr2_get_button(void)
-{
-	pthread_mutex_lock(&g_lock);
-	int b = g_function_button;
-	pthread_mutex_unlock(&g_lock);
-	return b;
 }
 
 /* --- Headset cameras (passthrough) ---
@@ -641,24 +573,35 @@ static int camera_power(int on)
 	return send_control(0x0B, 1, data, sizeof(data));
 }
 
+struct camera_thread_args {
+	unsigned char *buf;
+	int buf_bytes;
+};
+
 static void *camera_thread_fn(void *arg)
 {
-	(void)arg;
-	const int frame_bytes = CAMERA_HEADER_BYTES + 2 * PSVR2_CAM_PLANE_BYTES;
-	unsigned char *buf = malloc(frame_bytes + 4096);
-	if (buf == NULL) {
-		return NULL;
-	}
+	struct camera_thread_args *args = (struct camera_thread_args *)arg;
+	unsigned char *buf = args->buf;
+	int buf_bytes = args->buf_bytes;
+	free(args);
 
-	while (g_camera_running) {
+	const int frame_bytes = CAMERA_HEADER_BYTES + 2 * PSVR2_CAM_PLANE_BYTES;
+
+	while (atomic_load(&g_camera_running)) {
 		int transferred = 0;
 		int ret = libusb_bulk_transfer(g_dev, CAMERA_ENDPOINT, buf,
-		                               frame_bytes + 4096, &transferred, 300);
+		                               buf_bytes, &transferred, 300);
 		if (ret == LIBUSB_ERROR_TIMEOUT) {
-			camera_power(1); /* the stream may have stalled — re-request it */
+			if (atomic_load(&g_camera_running)) {
+				camera_power(1); /* the stream may have stalled — re-request it */
+			}
 			continue;
 		}
 		if (ret != 0) {
+			if (atomic_load(&g_camera_running)) {
+				fprintf(stderr, "psvr2: camera read error: %s\n", libusb_error_name(ret));
+			}
+			atomic_store(&g_camera_running, 0);
 			break;
 		}
 		if (transferred < frame_bytes || buf[0] != 'V' || buf[1] != 'I') {
@@ -677,20 +620,240 @@ static void *camera_thread_fn(void *arg)
 	return NULL;
 }
 
-int psvr2_camera_start(void)
+static void psvr2_camera_stop_locked(void)
 {
-	if (g_dev == NULL) {
+	int was_running = atomic_exchange(&g_camera_running, 0);
+	if (g_camera_thread_started) {
+		pthread_join(g_camera_thread, NULL);
+		g_camera_thread_started = 0;
+	}
+	if (was_running || g_camera_claimed) {
+		if (g_dev != NULL) {
+			camera_power(0);
+		}
+	}
+	if (g_camera_claimed) {
+		if (g_dev != NULL) {
+			libusb_release_interface(g_dev, CAMERA_INTERFACE);
+		}
+		g_camera_claimed = 0;
+	}
+}
+
+static void psvr2_stop_locked(void)
+{
+	psvr2_camera_stop_locked();
+	pthread_mutex_lock(&g_camera_lock);
+	free(g_camera_frame);
+	g_camera_frame = NULL;
+	g_camera_seq = 0;
+	g_camera_seq_taken = 0;
+	pthread_mutex_unlock(&g_camera_lock);
+
+	if (!atomic_load(&g_running) && g_dev == NULL && g_ctx == NULL) {
+		return;
+	}
+	atomic_store(&g_running, 0);
+	if (g_slam_thread_started) {
+		pthread_join(g_slam_thread, NULL);
+		g_slam_thread_started = 0;
+	}
+	if (g_status_thread_started) {
+		pthread_join(g_status_thread, NULL);
+		g_status_thread_started = 0;
+	}
+	cleanup_device_locked();
+}
+
+int psvr2_start(void)
+{
+	pthread_mutex_lock(&g_lifecycle_lock);
+	int ret = psvr2_start_locked();
+	pthread_mutex_unlock(&g_lifecycle_lock);
+	return ret;
+}
+
+void psvr2_stop(void)
+{
+	pthread_mutex_lock(&g_lifecycle_lock);
+	psvr2_stop_locked();
+	pthread_mutex_unlock(&g_lifecycle_lock);
+}
+
+int psvr2_link_lost(void)
+{
+	return !atomic_load(&g_running) || atomic_load(&g_link_lost);
+}
+
+int psvr2_restart(void)
+{
+	pthread_mutex_lock(&g_lifecycle_lock);
+	psvr2_stop_locked();
+	g_quiet_start = 1;
+	int ret = psvr2_start_locked();
+	g_quiet_start = 0;
+	pthread_mutex_unlock(&g_lifecycle_lock);
+	return ret;
+}
+
+int psvr2_connected(void)
+{
+	if (!atomic_load(&g_running)) {
+		return 0;
+	}
+	pthread_mutex_lock(&g_lock);
+	int valid = pose_valid();
+	pthread_mutex_unlock(&g_lock);
+	return valid;
+}
+
+int psvr2_get_pose(float quat_wxyz[4], float pos_xyz[3])
+{
+	if (quat_wxyz == NULL || pos_xyz == NULL) {
+		return 0;
+	}
+	pthread_mutex_lock(&g_lock);
+	memcpy(quat_wxyz, g_quat, sizeof(g_quat));
+	memcpy(pos_xyz, g_pos, sizeof(g_pos));
+	int have = pose_valid();
+	pthread_mutex_unlock(&g_lock);
+	return have;
+}
+
+int psvr2_get_status(int *proximity, int *ipd_mm)
+{
+	if (!atomic_load(&g_running)) {
 		return -1;
 	}
-	if (g_camera_running) {
+	pthread_mutex_lock(&g_lock);
+	int valid = status_valid();
+	if (valid) {
+		if (proximity != NULL) *proximity = g_proximity;
+		if (ipd_mm != NULL) *ipd_mm = g_ipd_mm;
+	}
+	pthread_mutex_unlock(&g_lock);
+	return valid ? 0 : -1;
+}
+
+int psvr2_get_motion(float gyro_radps[3], double *slam_age_s)
+{
+	pthread_mutex_lock(&g_lock);
+	if (gyro_radps != NULL) {
+		memcpy(gyro_radps, g_gyro, sizeof(g_gyro));
+	}
+	if (slam_age_s != NULL) {
+		*slam_age_s = g_have_pose ? monotonic_s() - g_slam_time : 0.0;
+	}
+	int have = pose_valid();
+	pthread_mutex_unlock(&g_lock);
+	return have;
+}
+
+int psvr2_get_predicted_quat(float lookahead_s, float out_wxyz[4])
+{
+	if (out_wxyz == NULL || !atomic_load(&g_running)) {
 		return 0;
+	}
+
+	struct imu_sample ring_snap[IMU_RING_SIZE];
+	int count = 0;
+	uint32_t slam_vts = 0;
+	double imu_time = 0.0;
+	float quat_snap[4];
+	float gyro_snap[3];
+
+	pthread_mutex_lock(&g_lock);
+	if (!pose_valid()) {
+		pthread_mutex_unlock(&g_lock);
+		return 0;
+	}
+	count = g_imu_count;
+	int idx = (g_imu_head - count + IMU_RING_SIZE) % IMU_RING_SIZE;
+	for (int n = 0; n < count; n++) {
+		ring_snap[n] = g_imu_ring[idx];
+		idx = (idx + 1) % IMU_RING_SIZE;
+	}
+	slam_vts = g_slam_vts;
+	imu_time = g_imu_time;
+	memcpy(quat_snap, g_quat, sizeof(quat_snap));
+	memcpy(gyro_snap, g_gyro, sizeof(gyro_snap));
+	pthread_mutex_unlock(&g_lock);
+
+	/* Integrate IMU samples newer than the SLAM pose (shared VTS timescale, us).
+	 * Unsigned subtraction handles counter wraparound correctly. */
+	float delta[4] = {1, 0, 0, 0};
+	for (int n = 0; n < count; n++) {
+		/* A sample covers the IMU_DT before its timestamp; the first one
+		 * after the pose only counts from the pose time on. Without this the
+		 * start of the integration snaps to sample boundaries and the
+		 * prediction jitters with every new SLAM pose while the head turns */
+		int32_t since_pose_us = (int32_t)(ring_snap[n].vts_us - slam_vts);
+		if (since_pose_us <= 0) {
+			continue;
+		}
+		float dt = since_pose_us < 500 ? (float)since_pose_us * 1e-6f : IMU_DT;
+		float dq[4];
+		quat_from_gyro(ring_snap[n].gyro, dt, dq);
+		quat_mul(delta, dq, delta);
+	}
+
+	/* Remainder: from the last IMU sample to the current frame + lookahead */
+	double tail = monotonic_s() - imu_time + (double)lookahead_s;
+	if (tail < 0.0) tail = 0.0;
+	if (tail > 0.1) tail = 0.1;
+	float dq[4];
+	quat_from_gyro(gyro_snap, (float)tail, dq);
+	quat_mul(delta, dq, delta);
+
+	/* The delta is integrated in Monado-mapped axes — bring the SLAM quaternion
+	 * into the same axes (as in process_slam_record) before multiplying */
+	float mapped[4] = {quat_snap[0], -quat_snap[2], -quat_snap[1], quat_snap[3]};
+	quat_mul(mapped, delta, out_wxyz);
+
+	float len = sqrtf(out_wxyz[0] * out_wxyz[0] + out_wxyz[1] * out_wxyz[1] +
+	                  out_wxyz[2] * out_wxyz[2] + out_wxyz[3] * out_wxyz[3]);
+	if (len > 1e-6f) {
+		for (int i = 0; i < 4; i++) {
+			out_wxyz[i] /= len;
+		}
+	}
+	return 1;
+}
+
+int psvr2_get_button(void)
+{
+	if (!atomic_load(&g_running)) {
+		return 0;
+	}
+	pthread_mutex_lock(&g_lock);
+	int b = status_valid() ? g_function_button : 0;
+	pthread_mutex_unlock(&g_lock);
+	return b;
+}
+
+int psvr2_camera_start(void)
+{
+	pthread_mutex_lock(&g_lifecycle_lock);
+	if (g_dev == NULL) {
+		pthread_mutex_unlock(&g_lifecycle_lock);
+		return -1;
+	}
+	if (atomic_load(&g_camera_running)) {
+		pthread_mutex_unlock(&g_lifecycle_lock);
+		return 0;
+	}
+	/* Clean up any previously exited camera thread/interface before restarting */
+	if (g_camera_thread_started || g_camera_claimed) {
+		psvr2_camera_stop_locked();
 	}
 
 	int ret = libusb_claim_interface(g_dev, CAMERA_INTERFACE);
 	if (ret != 0) {
 		fprintf(stderr, "psvr2: camera interface busy: %s\n", libusb_error_name(ret));
+		pthread_mutex_unlock(&g_lifecycle_lock);
 		return -1;
 	}
+	g_camera_claimed = 1;
 
 	pthread_mutex_lock(&g_camera_lock);
 	if (g_camera_frame == NULL) {
@@ -698,39 +861,64 @@ int psvr2_camera_start(void)
 	}
 	g_camera_seq = 0;
 	g_camera_seq_taken = 0;
+	int have_frame_buf = (g_camera_frame != NULL);
 	pthread_mutex_unlock(&g_camera_lock);
 
-	if (g_camera_frame == NULL) {
-		libusb_release_interface(g_dev, CAMERA_INTERFACE);
+	if (!have_frame_buf) {
+		psvr2_camera_stop_locked();
+		pthread_mutex_unlock(&g_lifecycle_lock);
 		return -1;
 	}
+
+	const int buf_bytes = CAMERA_HEADER_BYTES + 2 * PSVR2_CAM_PLANE_BYTES + 4096;
+	unsigned char *xfer_buf = malloc((size_t)buf_bytes);
+	struct camera_thread_args *targs = malloc(sizeof(*targs));
+	if (xfer_buf == NULL || targs == NULL) {
+		free(xfer_buf);
+		free(targs);
+		psvr2_camera_stop_locked();
+		pthread_mutex_unlock(&g_lifecycle_lock);
+		return -1;
+	}
+	targs->buf = xfer_buf;
+	targs->buf_bytes = buf_bytes;
 
 	/* The power-on command must come after claiming the interface */
-	camera_power(1);
-
-	g_camera_running = 1;
-	if (pthread_create(&g_camera_thread, NULL, camera_thread_fn, NULL) != 0) {
-		g_camera_running = 0;
-		camera_power(0);
-		libusb_release_interface(g_dev, CAMERA_INTERFACE);
+	if (camera_power(1) != 0) {
+		fprintf(stderr, "psvr2: camera power-on failed\n");
+		free(xfer_buf);
+		free(targs);
+		psvr2_camera_stop_locked();
+		pthread_mutex_unlock(&g_lifecycle_lock);
 		return -1;
 	}
+
+	atomic_store(&g_camera_running, 1);
+	if (pthread_create(&g_camera_thread, NULL, camera_thread_fn, targs) != 0) {
+		atomic_store(&g_camera_running, 0);
+		free(xfer_buf);
+		free(targs);
+		psvr2_camera_stop_locked();
+		pthread_mutex_unlock(&g_lifecycle_lock);
+		return -1;
+	}
+	g_camera_thread_started = 1;
+	pthread_mutex_unlock(&g_lifecycle_lock);
 	return 0;
 }
 
 void psvr2_camera_stop(void)
 {
-	if (!g_camera_running) {
-		return;
-	}
-	g_camera_running = 0;
-	pthread_join(g_camera_thread, NULL);
-	camera_power(0);
-	libusb_release_interface(g_dev, CAMERA_INTERFACE);
+	pthread_mutex_lock(&g_lifecycle_lock);
+	psvr2_camera_stop_locked();
+	pthread_mutex_unlock(&g_lifecycle_lock);
 }
 
 int psvr2_camera_get_frame(unsigned char *left, unsigned char *right)
 {
+	if (left == NULL || right == NULL) {
+		return 0;
+	}
 	int fresh = 0;
 	pthread_mutex_lock(&g_camera_lock);
 	if (g_camera_frame != NULL && g_camera_seq != g_camera_seq_taken) {

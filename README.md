@@ -36,9 +36,11 @@ brick) bridges that gap. No software can work around it.
   `MKX200`…) and track metadata; a format you pick by hand is remembered per file
 - Hardware video decoding (AVFoundation) — 8K HEVC is not a problem;
   playback speed 0.5–2× with pitch-corrected audio
-- Audio routes to the headset's headphones automatically. Recenter with the
-  Fn button — the small button on the underside of the visor, bottom right
-  when the headset is on your head
+- Audio routes to the headset's headphones automatically. Toggle camera
+  passthrough or recenter with the Fn button — the small button on the
+  underside of the visor, bottom right when the headset is on your head
+  (default PS5 mode: 1× passthrough, 2× recenter, hold for full recenter;
+  switchable to Classic mode in the remote window)
 - Control panel and file picker rendered inside the headset (appears on
   mouse move, anchored in space); timeline with click and drag seeking
 - File list with thumbnails, duration and resolution; the player remembers
@@ -54,10 +56,11 @@ brick) bridges that gap. No software can work around it.
   the headset is worn — take it off and your Mac is usable as usual, no
   alt-tabbing; on the first wear after launch the scene and panel recenter
   to your gaze
-- Passthrough: view from the headset's front cameras (double-press Fn
-  or `B`) to look around without removing the headset; video pauses and the
-  player UI hides. The cameras sit wider than your eyes, so converge the
-  images with `,`/`.`; `M` toggles stereo/mono, `+`/`-` sets the lens angle
+- Passthrough: view from the headset's front cameras (single-press Fn in
+  PS5 mode, `B`, or hold `Ctrl` for momentary peek) to look around without
+  removing the headset; video pauses and the player UI hides. The cameras sit
+  wider than your eyes, so converge the images with `,`/`.`; `M` toggles
+  stereo/mono, `+`/`-` sets the lens angle, `Z` cycles zoom
 - A remote/status window on the monitor: shows current state and hotkeys,
   keeps keyboard focus so macOS permission prompts never open invisibly on
   the headset display; its close button quits the player. If a permission
@@ -114,13 +117,15 @@ or Console.app.
 
 In macOS Settings, set the "PS VR2" display to 120 Hz.
 
-Keys: `Space` pause · `R`/Fn button on the headset — recenter (long-press Fn
-centers the video on your gaze, handy when lying down; double-press — camera
-view) · `B` camera view (`M` stereo/mono, `,`/`.` convergence) ·
-`F` projection · `G` stereo · `V` vertical flip · `,`/`.` stereo depth (pushes
-an uncomfortably close scene away; separate from camera convergence) ·
-`←/→` ±15 s · `↑/↓` volume · `9`/`0` headset brightness ·
-`+/-` fisheye FOV or camera lens angle · `Q` quit.
+Keys: `Space` pause · `R`/Fn button on the headset (PS5 mode: 1× camera view,
+2× recenter, long-press centers the video on your gaze, handy when lying
+down; Classic mode swaps 1×/2×) · `B` camera view (`M` stereo/mono, `,`/`.`
+convergence, `Z` zoom) · Hold `Ctrl` peek camera · `F` projection · `G` stereo ·
+`V` vertical flip · `,`/`.` stereo depth (pushes an uncomfortably close scene
+away; separate from camera convergence) · `←/→` ±15 s (`Shift+←/→` prev/next) ·
+`↑/↓` volume · `9`/`0` headset brightness · `+/-` fisheye FOV or camera lens
+angle · `L` A-B loop · `Z` zoom · `X` bed pitch · `Y` spatial audio · `1–5` rate ·
+`H` favorite · `K`/`J`/`N` bookmarks/markers · `Q` quit.
 Mouse: move — panel · click — select · right-drag — tilt scene ·
 wheel — scroll list. Trackpad: two-finger scroll — list, two-finger
 press-drag — tilt scene.
@@ -129,13 +134,20 @@ Debug: `P` pose prediction · `[`/`]` look-ahead bias · `T` measured/fixed look
 
 ## Layout
 
-- `player/` — the player itself: `main.swift` (AppKit + Metal +
-  AVFoundation + the shader), `overlay.swift` (in-headset panel and file
-  picker), `meta.swift` (thumbnail/metadata cache), `sweeper.swift` (moves
-  stray windows off the headset display), `passthrough.swift` (camera frames
-  to BC4 textures), `cpsvr2.c` (SLAM/IMU/status/camera streams over libusb),
-  `lut.c` (distortion table from Monado), `environment.jpg` (the space
-  panorama shown when nothing is playing)
+- `player/` — the player itself: `main.swift` (bootstrap & CLI), `AppDelegate.swift`
+  (lifecycle, display, USB watchdog, bridge polling), `Renderer.swift` (Metal
+  pipeline & `FramePacer`), `Shader.metal` + `ShaderTypes.h` (undistortion,
+  projections, YUV→RGB, passthrough & UI compositing), `VideoSource.swift`
+  (AVFoundation decoding & `SpatialAudioContext`), `HeadTracker.swift` (SLAM +
+  IMU pose math), `MediaFormat.swift` (projections, stereo & filename detection),
+  `InputController.swift` (keyboard & mouse handling), `RemoteWindow.swift`
+  (desktop remote/status window), `overlay.swift` (in-headset panel and file
+  picker), `meta.swift` (thumbnail/metadata cache, stores & `PlayerBridgeSync`),
+  `sweeper.swift` (moves stray windows off the headset display), `passthrough.swift`
+  (camera frames to BC4 textures), `cpsvr2.c` (SLAM/IMU/status/camera streams
+  over libusb), `lut.c` (distortion table from Monado), `environment.jpg` (the
+  space panorama shown when nothing is playing)
+- `tests/` — unit tests for C core, format detection, and JSON bridge (`make -C player test`)
 - `tools/nebula.swift` — generator of the space environment
   (`swift -O tools/nebula.swift 8192 player/environment.jpg <variant>`)
 - `tools/fix-hev1`, `tools/tag-hvc1` — fix HEVC files tagged `hev1`, which

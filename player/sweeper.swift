@@ -9,10 +9,11 @@ import ApplicationServices
 final class WindowSweeper {
     private let vrFrame: CGRect     // CG coordinates: y down from the top of the main screen
     private let targetFrame: CGRect // where to move windows (the regular monitor)
-    private var timer: Timer?
-    // Avoid spamming plates every 2 s about the same window
+    private let sweepQueue = DispatchQueue(label: "local.psvr2player.sweeper", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    // Accessed only on sweepQueue: avoid spamming plates every 2 s about the same window
     private var reported: [String: Double] = [:]
-    // app name, whether the move succeeded
+    // app name, whether the move succeeded (always delivered on main queue)
     var onStray: ((String, Bool) -> Void)?
 
     init(vrFrame: CGRect, targetFrame: CGRect) {
@@ -20,10 +21,24 @@ final class WindowSweeper {
         self.targetFrame = targetFrame
     }
 
+    deinit {
+        stop()
+    }
+
     func start() {
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        stop()
+        let t = DispatchSource.makeTimerSource(queue: sweepQueue)
+        t.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
+        t.setEventHandler { [weak self] in
             self?.sweep()
         }
+        timer = t
+        t.resume()
+    }
+
+    func stop() {
+        timer?.cancel()
+        timer = nil
     }
 
     private func sweep() {
@@ -31,6 +46,11 @@ final class WindowSweeper {
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else { return }
         let myPID = ProcessInfo.processInfo.processIdentifier
+        let now = CACurrentMediaTime()
+
+        if reported.count > 128 {
+            reported = reported.filter { now - $0.value < 120 }
+        }
 
         for info in list {
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
@@ -47,10 +67,11 @@ final class WindowSweeper {
             let moved = AXIsProcessTrusted() ? move(pid: pid, rect: rect) : false
 
             let key = "\(pid)-\(Int(rect.minX))-\(Int(rect.minY))"
-            let now = CACurrentMediaTime()
             if moved || (reported[key] ?? -1e9) + 30 < now {
                 reported[key] = now
-                onStray?(name, moved)
+                DispatchQueue.main.async { [weak self] in
+                    self?.onStray?(name, moved)
+                }
             }
         }
     }

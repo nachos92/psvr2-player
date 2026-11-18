@@ -7,6 +7,36 @@
 
 import AVFoundation
 
+enum FormatHelpers {
+    static func formatDuration(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+        let clamped = min(seconds, Double(Int.max / 2))
+        let total = Int(clamped.rounded())
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s)
+                     : String(format: "%d:%02d", m, s)
+    }
+}
+
+enum VideoFileFilter {
+    static let supportedExtensions: Set<String> = ["mp4", "m4v", "mov"]
+
+    static func isVideoFile(_ url: URL) -> Bool {
+        supportedExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func siblingVideos(around url: URL) throws -> [URL] {
+        let dir = url.deletingLastPathComponent()
+        let items = try FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        return items
+            .filter { isVideoFile($0) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+}
+
 final class VideoMetaCache {
     struct Meta {
         var thumb: CGImage?
@@ -14,95 +44,156 @@ final class VideoMetaCache {
         var dims: CGSize?
     }
 
+    private static let maxCacheEntries = 200
+
     private var cache: [String: Meta] = [:]
+    private var cacheOrder: [String] = []
     private var queued = Set<String>()
     private var queue: [URL] = []
-    private var busy = false
+    private var activeTask: Task<Void, Never>?
+    private var activeKey: String?
     var onUpdate: (() -> Void)?
 
-    func meta(for url: URL) -> Meta? { cache[url.path] }
+    private static func key(for url: URL) -> String {
+        url.standardizedFileURL.path
+    }
+
+    func meta(for url: URL) -> Meta? {
+        cache[Self.key(for: url)]
+    }
 
     // Queue a file for loading (repeated calls are ignored)
     func request(_ url: URL) {
         guard url.isFileURL else { return }
-        let key = url.path
-        guard cache[key] == nil, !queued.contains(key) else { return }
-        queued.insert(key)
+        let k = Self.key(for: url)
+        guard cache[k] == nil, !queued.contains(k), activeKey != k else { return }
+        queued.insert(k)
         queue.append(url)
         pump()
     }
 
-    // Drop the queue (list closed / folder changed): thumbnail decoding must
-    // not compete with playback. Visible rows will be queued again on the
-    // next redraw
+    // Drop the queue and cancel any active thumbnail decode so decoding never competes with playback.
     func cancelPending() {
         for url in queue {
-            queued.remove(url.path)
+            queued.remove(Self.key(for: url))
         }
         queue.removeAll()
+        activeTask?.cancel()
+        activeTask = nil
+        activeKey = nil
+    }
+
+    private func insertCache(_ meta: Meta, forKey key: String) {
+        if cache[key] == nil {
+            cacheOrder.append(key)
+            while cacheOrder.count > Self.maxCacheEntries {
+                let oldest = cacheOrder.removeFirst()
+                cache.removeValue(forKey: oldest)
+            }
+        }
+        cache[key] = meta
     }
 
     private func pump() {
-        guard !busy, !queue.isEmpty else { return }
+        guard activeTask == nil, !queue.isEmpty else { return }
         let url = queue.removeFirst()
-        busy = true
+        let key = Self.key(for: url)
+        queued.remove(key)
+        activeKey = key
 
-        Task.detached(priority: .utility) {
+        activeTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
             let asset = AVURLAsset(url: url)
             let duration = (try? await asset.load(.duration))?.seconds
             var dims: CGSize?
-            if let track = try? await asset.loadTracks(withMediaType: .video).first {
+            if !Task.isCancelled, let track = try? await asset.loadTracks(withMediaType: .video).first {
                 dims = try? await track.load(.naturalSize)
             }
 
-            let gen = AVAssetImageGenerator(asset: asset)
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 256, height: 256)
-            gen.requestedTimeToleranceBefore = .positiveInfinity
-            gen.requestedTimeToleranceAfter = .positiveInfinity
-            let t = CMTime(seconds: min(20, (duration ?? 20) * 0.15), preferredTimescale: 600)
-            var thumb = try? await gen.image(at: t).image
+            var thumb: CGImage?
+            if !Task.isCancelled {
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 256, height: 256)
+                gen.requestedTimeToleranceBefore = .positiveInfinity
+                gen.requestedTimeToleranceAfter = .positiveInfinity
+                let targetSec = min(20, (duration ?? 20) * 0.15)
+                let t = CMTime(seconds: targetSec.isFinite ? max(0, targetSec) : 0, preferredTimescale: 600)
+                thumb = try? await gen.image(at: t).image
 
-            // For SBS video (aspect ≥ 1.9) take only the left eye
-            if let th = thumb, let d = dims, d.height > 0, d.width / d.height > 1.9 {
-                thumb = th.cropping(
-                    to: CGRect(x: 0, y: 0, width: th.width / 2, height: th.height)) ?? th
+                // For SBS video (aspect >= 1.9) take only the left eye
+                if let th = thumb, let d = dims, d.height > 0, d.width / d.height > 1.9 {
+                    thumb = th.cropping(
+                        to: CGRect(x: 0, y: 0, width: th.width / 2, height: th.height)) ?? th
+                }
             }
 
+            let cancelled = Task.isCancelled
             let meta = Meta(thumb: thumb, durationS: duration, dims: dims)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.cache[url.path] = meta
-                self.busy = false
-                self.onUpdate?()
-                self.pump()
+                if !cancelled {
+                    // Only cache if at least one metadata field loaded; transient I/O errors remain retryable
+                    if meta.thumb != nil || meta.durationS != nil || meta.dims != nil {
+                        self.insertCache(meta, forKey: key)
+                    }
+                    self.activeTask = nil
+                    self.activeKey = nil
+                    self.onUpdate?()
+                    self.pump()
+                } else if self.activeKey == key {
+                    self.activeTask = nil
+                    self.activeKey = nil
+                    self.pump()
+                }
             }
         }
     }
+}
+
+private func storeFileKey(for url: URL) -> String {
+    url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
+}
+
+private func lookupWithLegacyFallback<T>(_ dict: [String: T], url: URL) -> T? {
+    dict[storeFileKey(for: url)] ?? (url.isFileURL ? dict[url.path] : nil)
 }
 
 // MARK: - Playback position memory
 
 enum ResumeStore {
     private static let key = "resumePositions"
+    private static let lock = NSLock()
 
     // In-memory cache: position() is called from list drawing every frame,
     // and reading the plist from UserDefaults each time is costly
     private static var cache: [String: Double] =
         (UserDefaults.standard.dictionary(forKey: key) as? [String: Double]) ?? [:]
 
-    static var allPositions: [String: Double] { cache }
+    static var allPositions: [String: Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache
+    }
 
     static func position(for url: URL) -> Double? {
         guard url.isFileURL else { return nil }
-        return cache[url.path]
+        lock.lock()
+        defer { lock.unlock() }
+        return lookupWithLegacyFallback(cache, url: url)
     }
 
     // nil — remove the entry (file watched to the end)
     static func set(_ pos: Double?, for url: URL) {
         guard url.isFileURL else { return }
-        cache[url.path] = pos
-        UserDefaults.standard.set(cache, forKey: key)
+        if let pos, !pos.isFinite { return }
+        lock.lock()
+        let k = storeFileKey(for: url)
+        cache[k] = pos
+        if url.path != k { cache.removeValue(forKey: url.path) }
+        let snapshot = cache
+        lock.unlock()
+        UserDefaults.standard.set(snapshot, forKey: key)
         PlayerBridgeSync.syncState()
     }
 }
@@ -112,36 +203,61 @@ enum ResumeStore {
 enum WatchedStore {
     private static let watchedKey = "watchedFiles"
     private static let durationKey = "fileDurations"
+    private static let lock = NSLock()
 
     private static var watchedCache: [String: Bool] =
         (UserDefaults.standard.dictionary(forKey: watchedKey) as? [String: Bool]) ?? [:]
     private static var durationCache: [String: Double] =
         (UserDefaults.standard.dictionary(forKey: durationKey) as? [String: Double]) ?? [:]
 
-    static var allWatched: [String: Bool] { watchedCache }
-    static var allDurations: [String: Double] { durationCache }
+    static var allWatched: [String: Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return watchedCache
+    }
+
+    static var allDurations: [String: Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        return durationCache
+    }
 
     static func isWatched(_ url: URL) -> Bool {
         guard url.isFileURL else { return false }
-        return watchedCache[url.path] == true
+        lock.lock()
+        defer { lock.unlock() }
+        return lookupWithLegacyFallback(watchedCache, url: url) == true
     }
 
     static func setWatched(_ watched: Bool, for url: URL) {
         guard url.isFileURL else { return }
+        lock.lock()
+        let k = storeFileKey(for: url)
         if watched {
-            watchedCache[url.path] = true
+            watchedCache[k] = true
         } else {
-            watchedCache[url.path] = nil
+            watchedCache[k] = nil
         }
-        UserDefaults.standard.set(watchedCache, forKey: watchedKey)
+        if url.path != k { watchedCache.removeValue(forKey: url.path) }
+        let snapshot = watchedCache
+        lock.unlock()
+        UserDefaults.standard.set(snapshot, forKey: watchedKey)
         PlayerBridgeSync.syncState()
     }
 
     static func setDuration(_ duration: Double, for url: URL) {
         guard url.isFileURL, duration.isFinite, duration > 0 else { return }
-        if let existing = durationCache[url.path], abs(existing - duration) < 1.0 { return }
-        durationCache[url.path] = duration
-        UserDefaults.standard.set(durationCache, forKey: durationKey)
+        lock.lock()
+        let k = storeFileKey(for: url)
+        if let existing = lookupWithLegacyFallback(durationCache, url: url), abs(existing - duration) < 1.0 {
+            lock.unlock()
+            return
+        }
+        durationCache[k] = duration
+        if url.path != k { durationCache.removeValue(forKey: url.path) }
+        let snapshot = durationCache
+        lock.unlock()
+        UserDefaults.standard.set(snapshot, forKey: durationKey)
         PlayerBridgeSync.syncState()
     }
 }
@@ -223,13 +339,15 @@ enum PeekOpacityStore {
     static let defaultValue: Float = 0.75
 
     static func clamp(_ value: Float) -> Float {
-        let norm = value > 1.0 ? value / 100.0 : value
+        guard value.isFinite else { return defaultValue }
+        // Accept both normalized 0.2..1.0 and integer-percent 20..100 inputs.
+        let norm = value >= 2.0 ? value / 100.0 : value
         return max(0.20, min(1.0, (norm * 100).rounded() / 100))
     }
 
     static var current: Float {
         get {
-            guard let raw = UserDefaults.standard.object(forKey: key) as? Float else {
+            guard let raw = (UserDefaults.standard.object(forKey: key) as? NSNumber)?.floatValue else {
                 return defaultValue
             }
             return clamp(raw)
@@ -247,25 +365,35 @@ enum PeekOpacityStore {
 // fisheye FOV, flip, depth, zoom, pitch, spatial audio). Takes priority over PlaybackConfig.detect
 enum FormatStore {
     private static let key = "fileFormats"
+    private static let lock = NSLock()
 
     private static var cache: [String: [String: Double]] =
         (UserDefaults.standard.dictionary(forKey: key) as? [String: [String: Double]]) ?? [:]
 
-    static var allFormats: [String: [String: Double]] { cache }
+    static var allFormats: [String: [String: Double]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache
+    }
 
     static func config(for url: URL) -> PlaybackConfig? {
-        guard url.isFileURL,
-              let e = cache[url.path],
-              let projection = e["projection"].flatMap({ Projection(rawValue: Int32($0)) }),
-              let stereo = e["stereo"].flatMap({ StereoLayout(rawValue: Int32($0)) }) else { return nil }
+        guard url.isFileURL else { return nil }
+        lock.lock()
+        let entry = lookupWithLegacyFallback(cache, url: url)
+        lock.unlock()
+        guard let e = entry,
+              let projRaw = e["projection"], projRaw.isFinite,
+              let stereoRaw = e["stereo"], stereoRaw.isFinite,
+              let projection = Projection(rawValue: Int32(projRaw)),
+              let stereo = StereoLayout(rawValue: Int32(stereoRaw)) else { return nil }
         var cfg = PlaybackConfig()
         cfg.projection = projection
         cfg.stereo = stereo
-        cfg.fisheyeFovDeg = Float(e["fov"] ?? 190)
+        if let fov = e["fov"], fov.isFinite { cfg.fisheyeFovDeg = Float(fov) }
         cfg.flipV = (e["flip"] ?? 1) < 0 ? -1 : 1
-        cfg.depth = Float(max(-0.1, min(0.1, e["depth"] ?? 0)))
-        cfg.zoom = Float(max(1.0, min(2.0, e["zoom"] ?? 1.0)))
-        cfg.pitchDeg = Float(max(-60.0, min(60.0, e["pitch_deg"] ?? 0.0)))
+        if let depth = e["depth"], depth.isFinite { cfg.depth = Float(depth) }
+        if let zoom = e["zoom"], zoom.isFinite { cfg.zoom = Float(zoom) }
+        if let pitch = e["pitch_deg"], pitch.isFinite { cfg.pitchDeg = Float(pitch) }
         cfg.spatialAudio = (e["spatial_audio"] ?? 0.0) > 0.5
         return cfg
     }
@@ -273,6 +401,8 @@ enum FormatStore {
     // nil — forget the entry (the format is back to what detection gives)
     static func set(_ cfg: PlaybackConfig?, for url: URL) {
         guard url.isFileURL else { return }
+        lock.lock()
+        let k = storeFileKey(for: url)
         if let cfg {
             let entry: [String: Double] = [
                 "projection": Double(cfg.projection.rawValue),
@@ -284,11 +414,14 @@ enum FormatStore {
                 "pitch_deg": Double(cfg.pitchDeg),
                 "spatial_audio": cfg.spatialAudio ? 1.0 : 0.0,
             ]
-            cache[url.path] = entry
+            cache[k] = entry
         } else {
-            cache[url.path] = nil
+            cache[k] = nil
         }
-        UserDefaults.standard.set(cache, forKey: key)
+        if url.path != k { cache.removeValue(forKey: url.path) }
+        let snapshot = cache
+        lock.unlock()
+        UserDefaults.standard.set(snapshot, forKey: key)
         PlayerBridgeSync.syncState()
     }
 }
@@ -325,6 +458,7 @@ enum LibraryFeedbackStore {
     private static let ratingKey = "libraryRatings"
     private static let bookmarksKey = "libraryBookmarks"
     private static let updatedKey = "libraryFeedbackUpdatedAt"
+    private static let lock = NSLock()
 
     private static var favCache: [String: Bool] =
         (UserDefaults.standard.dictionary(forKey: favKey) as? [String: Bool]) ?? [:]
@@ -335,70 +469,106 @@ enum LibraryFeedbackStore {
     private static var updatedCache: [String: Double] =
         (UserDefaults.standard.dictionary(forKey: updatedKey) as? [String: Double]) ?? [:]
 
-    static var allFavorites: [String: Bool] { favCache }
-    static var allRatings: [String: Int] { ratingCache }
-    static var allBookmarks: [String: [[String: Any]]] { bookmarkCache }
-    static var allUpdatedAt: [String: Double] { updatedCache }
+    static var allFavorites: [String: Bool] {
+        lock.lock(); defer { lock.unlock() }; return favCache
+    }
+    static var allRatings: [String: Int] {
+        lock.lock(); defer { lock.unlock() }; return ratingCache
+    }
+    static var allBookmarks: [String: [[String: Any]]] {
+        lock.lock(); defer { lock.unlock() }; return bookmarkCache
+    }
+    static var allUpdatedAt: [String: Double] {
+        lock.lock(); defer { lock.unlock() }; return updatedCache
+    }
 
-    private static func key(for url: URL) -> String {
-        url.isFileURL ? url.path : url.absoluteString
+    private static func serializeBookmarks(_ list: [ChapterMarker]) -> [[String: Any]] {
+        list.filter { $0.time.isFinite && $0.time >= 0 }
+            .sorted { $0.time < $1.time }
+            .map { ["time": ($0.time * 100).rounded() / 100, "label": $0.label] }
     }
 
     static func isFavorite(for url: URL) -> Bool {
-        favCache[key(for: url)] == true
+        lock.lock()
+        defer { lock.unlock() }
+        return lookupWithLegacyFallback(favCache, url: url) == true
     }
 
     static func setFavorite(_ fav: Bool, for url: URL, fromHeadset: Bool = true) {
-        let k = key(for: url)
+        let k = storeFileKey(for: url)
+        lock.lock()
         favCache[k] = fav
-        UserDefaults.standard.set(favCache, forKey: favKey)
+        let favSnap = favCache
+        var updSnap: [String: Double]?
         if fromHeadset {
             updatedCache[k] = Date().timeIntervalSince1970
-            UserDefaults.standard.set(updatedCache, forKey: updatedKey)
+            updSnap = updatedCache
+        }
+        lock.unlock()
+        UserDefaults.standard.set(favSnap, forKey: favKey)
+        if let updSnap {
+            UserDefaults.standard.set(updSnap, forKey: updatedKey)
             PlayerBridgeSync.syncState()
         }
     }
 
     static func rating(for url: URL) -> Int {
-        ratingCache[key(for: url)] ?? 0
+        lock.lock()
+        defer { lock.unlock() }
+        return lookupWithLegacyFallback(ratingCache, url: url) ?? 0
     }
 
     static func setRating(_ rating: Int, for url: URL, fromHeadset: Bool = true) {
-        let k = key(for: url)
+        let k = storeFileKey(for: url)
+        lock.lock()
         ratingCache[k] = max(0, min(5, rating))
-        UserDefaults.standard.set(ratingCache, forKey: ratingKey)
+        let ratingSnap = ratingCache
+        var updSnap: [String: Double]?
         if fromHeadset {
             updatedCache[k] = Date().timeIntervalSince1970
-            UserDefaults.standard.set(updatedCache, forKey: updatedKey)
+            updSnap = updatedCache
+        }
+        lock.unlock()
+        UserDefaults.standard.set(ratingSnap, forKey: ratingKey)
+        if let updSnap {
+            UserDefaults.standard.set(updSnap, forKey: updatedKey)
             PlayerBridgeSync.syncState()
         }
     }
 
     static func bookmarks(for url: URL) -> [ChapterMarker] {
-        let k = key(for: url)
-        guard let rawList = bookmarkCache[k] else { return [] }
+        lock.lock()
+        let rawList = lookupWithLegacyFallback(bookmarkCache, url: url)
+        lock.unlock()
+        guard let rawList else { return [] }
         return rawList.compactMap { item in
-            guard let t = item["time"] as? Double, t >= 0 else { return nil }
+            guard let t = item["time"] as? Double, t.isFinite, t >= 0 else { return nil }
             let lbl = (item["label"] as? String) ?? "Bookmark"
             return ChapterMarker(time: t, label: lbl, isBookmark: true)
         }.sorted { $0.time < $1.time }
     }
 
     static func setBookmarks(_ list: [ChapterMarker], for url: URL, fromHeadset: Bool = true) {
-        let k = key(for: url)
-        let raw: [[String: Any]] = list.sorted { $0.time < $1.time }.map {
-            ["time": ($0.time * 100).rounded() / 100, "label": $0.label]
-        }
+        let k = storeFileKey(for: url)
+        let raw = serializeBookmarks(list)
+        lock.lock()
         bookmarkCache[k] = raw
-        UserDefaults.standard.set(bookmarkCache, forKey: bookmarksKey)
+        let bmSnap = bookmarkCache
+        var updSnap: [String: Double]?
         if fromHeadset {
             updatedCache[k] = Date().timeIntervalSince1970
-            UserDefaults.standard.set(updatedCache, forKey: updatedKey)
+            updSnap = updatedCache
+        }
+        lock.unlock()
+        UserDefaults.standard.set(bmSnap, forKey: bookmarksKey)
+        if let updSnap {
+            UserDefaults.standard.set(updSnap, forKey: updatedKey)
             PlayerBridgeSync.syncState()
         }
     }
 
     static func addBookmark(at time: Double, label: String, for url: URL) -> [ChapterMarker] {
+        guard time.isFinite else { return bookmarks(for: url) }
         var current = bookmarks(for: url)
         current.append(ChapterMarker(time: max(0, time), label: label, isBookmark: true))
         setBookmarks(current, for: url, fromHeadset: true)
@@ -407,22 +577,27 @@ enum LibraryFeedbackStore {
 
     // Seed from VM launch payload only if the headset does not have newer unsynced edits
     static func seedFromLaunch(url: URL, favorite: Bool?, rating: Int?, bookmarks: [ChapterMarker]) {
-        let k = key(for: url)
+        let k = storeFileKey(for: url)
+        lock.lock()
+        var favSnap: [String: Bool]?
+        var ratingSnap: [String: Int]?
+        var bmSnap: [String: [[String: Any]]]?
         if let favorite {
             favCache[k] = favorite
-            UserDefaults.standard.set(favCache, forKey: favKey)
+            favSnap = favCache
         }
         if let rating {
             ratingCache[k] = max(0, min(5, rating))
-            UserDefaults.standard.set(ratingCache, forKey: ratingKey)
+            ratingSnap = ratingCache
         }
         if !bookmarks.isEmpty || bookmarkCache[k] == nil {
-            let raw: [[String: Any]] = bookmarks.sorted { $0.time < $1.time }.map {
-                ["time": ($0.time * 100).rounded() / 100, "label": $0.label]
-            }
-            bookmarkCache[k] = raw
-            UserDefaults.standard.set(bookmarkCache, forKey: bookmarksKey)
+            bookmarkCache[k] = serializeBookmarks(bookmarks)
+            bmSnap = bookmarkCache
         }
+        lock.unlock()
+        if let favSnap { UserDefaults.standard.set(favSnap, forKey: favKey) }
+        if let ratingSnap { UserDefaults.standard.set(ratingSnap, forKey: ratingKey) }
+        if let bmSnap { UserDefaults.standard.set(bmSnap, forKey: bookmarksKey) }
     }
 }
 
@@ -463,6 +638,7 @@ enum PlayerBridgeSync {
     private static let syncQueue = DispatchQueue(label: "local.psvr2player.bridge", qos: .utility)
     private static let nowPlayingLock = NSLock()
     private static var lastNowPlaying: [String: Any] = [:]
+    private static var pendingSyncWork: DispatchWorkItem?
 
     static var bridgeDirectory: URL {
         if let envDir = ProcessInfo.processInfo.environment["PSVR2_BRIDGE_DIR"], !envDir.isEmpty {
@@ -498,32 +674,68 @@ enum PlayerBridgeSync {
         if !npSnapshot.isEmpty {
             snapshot["now_playing"] = npSnapshot
         }
+
+        // Coalesce bursty back-to-back store updates (e.g. duration + resume on the same tick).
+        let delay: DispatchTimeInterval = (nowPlaying != nil) ? .milliseconds(0) : .milliseconds(50)
         syncQueue.async {
-            let dir = bridgeDirectory
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let stateURL = dir.appendingPathComponent("state.json")
-            let tmpURL = dir.appendingPathComponent("state.tmp")
-            guard let data = try? JSONSerialization.data(withJSONObject: snapshot, options: [.prettyPrinted]) else { return }
-            do {
-                try data.write(to: tmpURL, options: .atomic)
-                if FileManager.default.fileExists(atPath: stateURL.path) {
-                    _ = try? FileManager.default.replaceItemAt(stateURL, withItemAt: tmpURL)
-                } else {
-                    try FileManager.default.moveItem(at: tmpURL, to: stateURL)
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: tmpURL)
+            pendingSyncWork?.cancel()
+            let work = DispatchWorkItem {
+                writeStateSnapshot(snapshot)
+            }
+            pendingSyncWork = work
+            if nowPlaying != nil {
+                work.perform()
+            } else {
+                syncQueue.asyncAfter(deadline: .now() + delay, execute: work)
             }
         }
+    }
+
+    private static func writeStateSnapshot(_ snapshot: [String: Any]) {
+        let dir = bridgeDirectory
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            print("[bridge] cannot create state directory: \(error.localizedDescription)")
+            return
+        }
+        let stateURL = dir.appendingPathComponent("state.json")
+        let tmpURL = dir.appendingPathComponent("state.tmp")
+        do {
+            let data = try JSONSerialization.data(withJSONObject: snapshot, options: [.prettyPrinted])
+            try data.write(to: tmpURL, options: .atomic)
+            if FileManager.default.fileExists(atPath: stateURL.path) {
+                _ = try FileManager.default.replaceItemAt(stateURL, withItemAt: tmpURL)
+            } else {
+                try FileManager.default.moveItem(at: tmpURL, to: stateURL)
+            }
+        } catch {
+            print("[bridge] state write failed: \(error.localizedDescription)")
+            try? FileManager.default.removeItem(at: tmpURL)
+        }
+    }
+
+    private static func validStreamURL(_ str: String) -> URL? {
+        guard !str.isEmpty,
+              let url = URL(string: str),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        return url
     }
 
     private static func parseMarkers(_ rawList: Any?, isBookmark: Bool) -> [ChapterMarker] {
         guard let arr = rawList as? [[String: Any]] else { return [] }
         return arr.compactMap { item in
-            guard let t = item["time"] as? Double, t >= 0 else { return nil }
+            guard let t = (item["time"] as? NSNumber)?.doubleValue,
+                  t.isFinite, t >= 0, t <= 86400 * 7 else { return nil }
             let lbl = (item["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return ChapterMarker(time: t, label: lbl.isEmpty ? "Marker" : lbl, isBookmark: isBookmark)
         }.sorted { $0.time < $1.time }
+    }
+
+    private static func finiteDouble(_ raw: Any?) -> Double? {
+        guard let d = (raw as? NSNumber)?.doubleValue, d.isFinite else { return nil }
+        return d
     }
 
     private static func parseFormatDict(_ fmt: [String: Any]) -> (
@@ -538,11 +750,11 @@ enum PlayerBridgeSync {
     ) {
         let proj = (fmt["projection"] as? Int).flatMap { Projection(rawValue: Int32($0)) }
         let stereo = (fmt["stereo"] as? Int).flatMap { StereoLayout(rawValue: Int32($0)) }
-        let fov = (fmt["fov"] as? Double).map { Float($0) }
-        let flip: Float? = (fmt["flip"] as? Double).map { $0 < 0 ? -1 : 1 }
-        let depth = (fmt["depth"] as? Double).map { Float(max(-0.1, min(0.1, $0))) }
-        let zoom = (fmt["zoom"] as? Double).map { Float(max(1.0, min(2.0, $0))) }
-        let pitchDeg = (fmt["pitch_deg"] as? Double).map { Float(max(-60.0, min(60.0, $0))) }
+        let fov = finiteDouble(fmt["fov"]).map { Float(max(80.0, min(280.0, $0))) }
+        let flip: Float? = finiteDouble(fmt["flip"]).map { $0 < 0 ? -1 : 1 }
+        let depth = finiteDouble(fmt["depth"]).map { Float(max(-0.1, min(0.1, $0))) }
+        let zoom = finiteDouble(fmt["zoom"]).map { Float(max(1.0, min(2.0, $0))) }
+        let pitchDeg = finiteDouble(fmt["pitch_deg"]).map { Float(max(-60.0, min(60.0, $0))) }
         let spatial = fmt["spatial_audio"] as? Bool
         return (proj, stereo, fov, flip, depth, zoom, pitchDeg, spatial)
     }
@@ -554,12 +766,10 @@ enum PlayerBridgeSync {
         if let audioStr = raw["audio_target"] as? String, let target = AudioTarget(rawValue: audioStr) {
             ov.audioTarget = target
         }
-        if let peekRaw = raw["peek_opacity"] as? Double {
-            ov.peekOpacity = PeekOpacityStore.clamp(Float(peekRaw))
-        } else if let peekRawInt = raw["peek_opacity"] as? Int {
-            ov.peekOpacity = PeekOpacityStore.clamp(Float(peekRawInt))
+        if let peekRaw = (raw["peek_opacity"] as? NSNumber)?.floatValue, peekRaw.isFinite {
+            ov.peekOpacity = PeekOpacityStore.clamp(peekRaw)
         }
-        if let sUrlStr = raw["stream_url"] as? String, let sUrl = URL(string: sUrlStr) {
+        if let sUrlStr = raw["stream_url"] as? String, let sUrl = validStreamURL(sUrlStr) {
             ov.streamURL = sUrl
             ov.targetURL = sUrl
         } else if let targetPath = raw["target_file"] as? String, !targetPath.isEmpty {
@@ -581,19 +791,22 @@ enum PlayerBridgeSync {
         }
         if let reset = raw["reset_resume"] as? Bool, reset {
             ov.resetResume = true
-        } else if let resSec = raw["resume_seconds"] as? Double {
+        } else if let resSec = (raw["resume_seconds"] as? NSNumber)?.doubleValue,
+                  resSec.isFinite, resSec >= 0, resSec <= 86400 * 7 {
             ov.resumeSeconds = resSec
         }
         ov.chapters = parseMarkers(raw["chapters"], isBookmark: false)
         ov.bookmarks = parseMarkers(raw["bookmarks"], isBookmark: true)
         ov.favorite = raw["favorite"] as? Bool
-        ov.rating = raw["rating"] as? Int
+        if let rating = raw["rating"] as? Int {
+            ov.rating = max(0, min(5, rating))
+        }
         ov.autoNext = (raw["auto_next"] as? Bool) ?? false
 
         if let pl = raw["playlist"] as? [[String: Any]] {
             ov.playlist = pl.compactMap { entry in
                 let entryURL: URL?
-                if let sUrl = entry["stream_url"] as? String, !sUrl.isEmpty, let u = URL(string: sUrl) {
+                if let sUrl = entry["stream_url"] as? String, let u = validStreamURL(sUrl) {
                     entryURL = u
                 } else if let p = entry["path"] as? String, !p.isEmpty {
                     entryURL = URL(fileURLWithPath: p)
@@ -617,20 +830,42 @@ enum PlayerBridgeSync {
                 pe.chapters = parseMarkers(entry["chapters"], isBookmark: false)
                 pe.bookmarks = parseMarkers(entry["bookmarks"], isBookmark: true)
                 pe.favorite = (entry["favorite"] as? Bool) ?? false
-                pe.rating = (entry["rating"] as? Int) ?? 0
+                pe.rating = max(0, min(5, (entry["rating"] as? Int) ?? 0))
                 return pe
             }
         }
         return ov
     }
 
-    static func consumeLaunchOverride(for url: URL) -> LaunchOverride? {
-        let launchURL = bridgeDirectory.appendingPathComponent("vm_launch.json")
-        guard let data = try? Data(contentsOf: launchURL),
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    // Atomically claims a bridge JSON file by moving it before reading so writers cannot race deletion.
+    private static func claimAndReadJSON(named filename: String) -> [String: Any]? {
+        let srcURL = bridgeDirectory.appendingPathComponent(filename)
+        let claimedURL = bridgeDirectory.appendingPathComponent("\(filename).\(UUID().uuidString).claimed")
+        do {
+            try FileManager.default.moveItem(at: srcURL, to: claimedURL)
+        } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
+            return nil
+        } catch {
+            print("[bridge] failed to claim \(filename): \(error.localizedDescription)")
             return nil
         }
+        defer { try? FileManager.default.removeItem(at: claimedURL) }
 
+        do {
+            let data = try Data(contentsOf: claimedURL)
+            guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                print("[bridge] \(filename) is not a JSON object")
+                return nil
+            }
+            return raw
+        } catch {
+            print("[bridge] failed to parse \(filename): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    static func consumeLaunchOverride(for url: URL) -> LaunchOverride? {
+        guard let raw = claimAndReadJSON(named: "vm_launch.json") else { return nil }
         let ov = parseOverride(from: raw)
         let targetStd = (raw["target_file"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
         let rawStd = (raw["raw_file"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
@@ -639,13 +874,11 @@ enum PlayerBridgeSync {
         let matchesStream = !url.isFileURL && url.absoluteString == streamStr
 
         if matchesFile || matchesStream {
-            try? FileManager.default.removeItem(at: launchURL)
             return ov
         }
 
-        // Non-matching stale launch file: remove it so live timer polling does not hijack CLI/Finder open,
+        // Non-matching stale launch file: already claimed/removed so live polling won't hijack CLI/Finder open,
         // while still honoring audio_target preference if present.
-        try? FileManager.default.removeItem(at: launchURL)
         var audioOnly = LaunchOverride()
         audioOnly.audioTarget = ov.audioTarget
         return audioOnly
@@ -653,28 +886,22 @@ enum PlayerBridgeSync {
 
     // Consumes any pending launch request (including stream URLs or remote open while running)
     static func pollPendingLaunch() -> LaunchOverride? {
-        let launchURL = bridgeDirectory.appendingPathComponent("vm_launch.json")
-        guard FileManager.default.fileExists(atPath: launchURL.path),
-              let data = try? Data(contentsOf: launchURL),
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let raw = claimAndReadJSON(named: "vm_launch.json") else { return nil }
+        let ov = parseOverride(from: raw)
+        guard ov.targetURL != nil else {
+            print("[bridge] ignoring vm_launch.json without valid target/stream URL")
             return nil
         }
-        let ov = parseOverride(from: raw)
-        guard ov.targetURL != nil else { return nil }
-        try? FileManager.default.removeItem(at: launchURL)
         return ov
     }
 
     // Consumes any pending live remote command sent by VM or CLI (`vm_command.json`)
     static func pollPendingCommand() -> RemoteCommand? {
-        let cmdURL = bridgeDirectory.appendingPathComponent("vm_command.json")
-        guard FileManager.default.fileExists(atPath: cmdURL.path),
-              let data = try? Data(contentsOf: cmdURL),
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let action = raw["action"] as? String, !action.isEmpty else {
+        guard let raw = claimAndReadJSON(named: "vm_command.json") else { return nil }
+        guard let action = raw["action"] as? String, !action.isEmpty else {
+            print("[bridge] ignoring vm_command.json without action")
             return nil
         }
-        try? FileManager.default.removeItem(at: cmdURL)
         return RemoteCommand(
             cmdID: raw["cmd_id"] as? String,
             action: action,

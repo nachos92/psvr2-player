@@ -18,12 +18,14 @@ Usage:
     tag-hvc1 -r <file|folder> ...   revert hvc1 → hev1
 """
 
+import argparse
 import os
 import struct
 import sys
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v"}
 CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl"}
+MAX_SAMPLE_ENTRY_BYTES = 16 * 1024 * 1024
 
 
 def find_sample_entries(fh, start, end):
@@ -37,7 +39,10 @@ def find_sample_entries(fh, start, end):
             break
         size, typ = struct.unpack(">I4s", header)
         if size == 1:
-            size = struct.unpack(">Q", fh.read(8))[0]
+            ext = fh.read(8)
+            if len(ext) < 8:
+                break
+            size = struct.unpack(">Q", ext)[0]
             body = pos + 16
         elif size == 0:
             size = end - pos
@@ -50,14 +55,17 @@ def find_sample_entries(fh, start, end):
         if typ in CONTAINERS:
             entries += find_sample_entries(fh, body, pos + size)
         elif typ == b"stsd":
+            stsd_end = pos + size
+            if body + 8 > stsd_end:
+                break
             fh.seek(body + 4)  # version + flags
             count = struct.unpack(">I", fh.read(4))[0]
             for _ in range(count):
                 epos = fh.tell()
-                if epos + 8 > end:
+                if epos + 8 > stsd_end:
                     break
                 esize, etype = struct.unpack(">I4s", fh.read(8))
-                if esize < 8:
+                if esize < 8 or epos + esize > stsd_end:
                     break
                 entries.append((epos + 4, etype, epos, esize))
                 fh.seek(epos + esize)
@@ -65,15 +73,39 @@ def find_sample_entries(fh, start, end):
     return entries
 
 
+def find_hvcc_box(data):
+    """Walk child atoms inside VisualSampleEntry (after 86-byte header) to locate hvcC payload."""
+    # SampleEntry (8 box hdr + 8) + VisualSampleEntry fixed fields (70) = 86 bytes
+    pos = 86
+    while pos + 8 <= len(data):
+        box_size, box_type = struct.unpack(">I4s", data[pos:pos + 8])
+        hdr_size = 8
+        if box_size == 1:
+            if pos + 16 > len(data):
+                break
+            box_size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+            hdr_size = 16
+        elif box_size == 0:
+            box_size = len(data) - pos
+        if box_size < hdr_size or pos + box_size > len(data):
+            break
+        if box_type == b"hvcC":
+            return data[pos + hdr_size:pos + box_size]
+        pos += box_size
+    return None
+
+
 def hvcc_has_parameter_sets(fh, entry_pos, entry_size):
     """Whether the hvcC box contains SPS and PPS parameter sets."""
+    if entry_size > MAX_SAMPLE_ENTRY_BYTES:
+        return False, "sample entry too large"
     fh.seek(entry_pos)
     data = fh.read(entry_size)
-    idx = data.find(b"hvcC")
-    if idx < 0:
+    if len(data) < entry_size:
+        return False, "truncated sample entry"
+    box = find_hvcc_box(data)
+    if box is None:
         return False, "no hvcC box"
-
-    box = data[idx + 4:]
     if len(box) < 23:
         return False, "hvcC truncated"
 
@@ -153,26 +185,23 @@ def collect(paths):
 
 
 def main():
-    args = sys.argv[1:]
-    dry_run = "-n" in args
-    revert = "-r" in args
-    paths = [a for a in args if not a.startswith("-")]
+    parser = argparse.ArgumentParser(description="Instant in-place hev1 <-> hvc1 tag fix.")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="show what can be fixed without modifying files")
+    parser.add_argument("-r", "--revert", action="store_true", help="revert hvc1 -> hev1")
+    parser.add_argument("paths", nargs="+", help="files or folders to process")
+    args = parser.parse_args()
 
-    if not paths:
-        print(__doc__)
-        return 1
-
-    files = collect(paths)
+    files = collect(args.paths)
     print(f"Checking files: {len(files)}")
 
     fixed = 0
     for path in files:
         try:
-            fixed += process(path, dry_run, revert)
+            fixed += process(path, args.dry_run, args.revert)
         except OSError as exc:
             print(f"  ! {os.path.basename(path)}: {exc}")
 
-    if dry_run:
+    if args.dry_run:
         print(f"Tracks that can be fixed: {fixed}")
     else:
         print(f"Tracks fixed: {fixed}")

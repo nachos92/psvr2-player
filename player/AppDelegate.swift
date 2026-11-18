@@ -1,0 +1,849 @@
+// Application lifecycle, display management, USB watchdog, live bridge polling, and video loading.
+
+import AppKit
+import AVFoundation
+import Metal
+import MetalKit
+
+extension NSScreen {
+    static var desktopScreen: NSScreen? {
+        screens.first { !$0.localizedName.localizedCaseInsensitiveContains("PS VR2") }
+            ?? main
+            ?? screens.first
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow!
+    var renderer: Renderer!
+    var keyMonitor: Any?
+    var rightDragMonitor: Any?
+    var screenObserver: NSObjectProtocol?
+    var cvLink: CVDisplayLink?
+    var headsetDisplayID: CGDirectDisplayID = 0
+    var runningInPreview = false
+
+    static func findVRScreen() -> NSScreen? {
+        NSScreen.screens.first {
+            $0.localizedName.localizedCaseInsensitiveContains("PS VR2")
+                || ($0.frame.width * $0.backingScaleFactor) == 4000
+        }
+    }
+
+    static func vrDisplayIsMirrored() -> Bool {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return false }
+        for id in ids.prefix(Int(count)) where CGDisplayMirrorsDisplay(id) != 0 {
+            if CGDisplayVendorNumber(id) == 0x4DD9 { return true } // EDID "SNY"
+            let modes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode] ?? []
+            if modes.contains(where: { $0.pixelWidth == 4000 }) { return true }
+        }
+        return false
+    }
+
+    var playerView: PlayerView?
+    var accessHelperWindow: NSWindow?
+    var remoteControl: RemoteControlWindow?
+    var statusTimer: Timer?
+    var sweeper: WindowSweeper?
+    var usbTimer: Timer?
+    var bridgePollTimer: Timer?
+    private var usbRestarting = false
+    private var lastConsumedLaunchID: String?
+    private var videoURL: URL?
+
+    init(videoURL: URL?) {
+        self.videoURL = videoURL
+    }
+
+    // "Open With", a drop on the Dock icon, `open -a PSVR2Player file`
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first else { return }
+        guard let renderer else {
+            videoURL = url
+            return
+        }
+        guard url.standardizedFileURL != renderer.video?.url.standardizedFileURL else { return }
+        print("[player] open request: \(url.path)")
+        loadVideo(url)
+    }
+
+    private func showFatalErrorAndTerminate(_ message: String) {
+        print("[player] FATAL: \(message)")
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "PSVR2 Player could not start"
+        alert.informativeText = message
+        alert.addButton(withTitle: "Quit")
+        alert.runModal()
+        NSApp.terminate(nil)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        var calibration = [Float](repeating: 0, count: 8)
+        let usbOK = psvr2_start() == 0
+        if usbOK {
+            print("[usb] PSVR2 connected, SLAM tracking started")
+            if psvr2_get_distortion_calibration(&calibration) != 0 {
+                calibration = [-0.09919293, 0, 0.09919293, 0, 1, 0, 1, 0]
+            }
+            print("[usb] Distortion calibration: \(calibration)")
+            psvr2_set_brightness(HeadsetBrightness.value)
+        } else {
+            print("[usb] !!! Headset not found on USB — rendering without tracking")
+            calibration = [-0.09919293, 0, 0.09919293, 0, 1, 0, 1, 0]
+        }
+
+        let vrScreen = Self.findVRScreen()
+        guard let screen = vrScreen ?? NSScreen.desktopScreen else {
+            showFatalErrorAndTerminate("No display screen is available.")
+            return
+        }
+        if vrScreen == nil {
+            print("[display] !!! PS VR2 display not found — output to a window on the main screen")
+        } else {
+            print("[display] PS VR2 display: \(screen.frame)")
+        }
+
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            showFatalErrorAndTerminate("Metal GPU device is not available on this Mac.")
+            return
+        }
+
+        do {
+            renderer = try Renderer(device: device, config: PlaybackConfig(), calibration: calibration)
+        } catch {
+            showFatalErrorAndTerminate("Metal renderer initialization failed: \(error.localizedDescription)")
+            return
+        }
+
+        renderer.passthrough = PassthroughSource(device: device)
+        renderer.proximityEnabled = usbOK && vrScreen != nil
+
+        guard let overlay = UIOverlay(device: device) else {
+            showFatalErrorAndTerminate("Unable to allocate Metal UI overlay texture.")
+            return
+        }
+        overlay.renderer = renderer
+        overlay.captureEnabled = vrScreen != nil
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        overlay.warpPoint = CGPoint(x: screen.frame.midX, y: primaryHeight - screen.frame.midY)
+        let deskScreen = NSScreen.desktopScreen ?? screen
+        overlay.desktopScreenRect = CGRect(
+            x: deskScreen.frame.minX,
+            y: primaryHeight - deskScreen.frame.maxY,
+            width: deskScreen.frame.width,
+            height: deskScreen.frame.height)
+        overlay.desktopWarpPoint = CGPoint(x: deskScreen.frame.midX, y: primaryHeight - deskScreen.frame.midY)
+        overlay.onOpenFile = { [weak self] url in
+            self?.loadVideo(url)
+        }
+        overlay.onWindowLevelRequest = { [weak self] onTop in
+            onTop ? self?.hideAccessHelper() : self?.showAccessHelper()
+        }
+        renderer.overlay = overlay
+        renderer.onOpenPlaylistEntry = { [weak self] index in
+            self?.openPlaylistEntry(at: index)
+        }
+        renderer.onPlayNext = { [weak self] random in
+            self?.playNext(random: random)
+        }
+        renderer.onPlayPrev = { [weak self] in
+            self?.playPrev()
+        }
+        renderer.onToggleAudioTarget = { [weak self] in
+            self?.playerView?.toggleAudioTarget()
+        }
+        renderer.onPassthroughChanged = { [weak self] active in
+            guard let self else { return }
+            if !active && self.renderer.wornState {
+                self.activatePlayerForHeadset()
+            }
+            self.remoteControl?.updateStatus(renderer: self.renderer)
+        }
+        renderer.onStateSyncNeeded = { [weak self] in
+            self?.syncNowPlayingState()
+        }
+
+        if vrScreen == nil {
+            runningInPreview = true
+            overlay.showOSD(
+                Self.vrDisplayIsMirrored()
+                    ? "PS VR2 mirrors the monitor — set it to \u{201C}Extended display\u{201D} in Displays settings"
+                    : "Headset not found — power on PS VR2, then restart the player",
+                duration: 3600)
+        }
+
+        if let url = videoURL {
+            loadVideo(url)
+        } else if let pending = PlayerBridgeSync.pollPendingLaunch(), let target = pending.targetURL {
+            lastConsumedLaunchID = pending.launchID
+            loadVideo(target, preConsumedBridge: pending)
+        }
+
+        let view = PlayerView(frame: screen.frame, device: device)
+        view.renderer = renderer
+        view.delegate = renderer
+        view.colorPixelFormat = .bgra8Unorm
+        view.isPaused = true
+        view.enableSetNeedsDisplay = false
+        playerView = view
+
+        if vrScreen != nil {
+            window = NSWindow(
+                contentRect: screen.frame, styleMask: [.borderless],
+                backing: .buffered, defer: false, screen: screen)
+            window.level = .mainMenu + 1
+            window.setFrame(screen.frame, display: true)
+            window.contentView = view
+            window.orderFrontRegardless()
+            setupRemoteControlWindow(screen: deskScreen)
+        } else {
+            let rect = NSRect(x: 100, y: 100, width: 1000, height: 510)
+            window = NSWindow(
+                contentRect: rect, styleMask: [.titled, .closable, .resizable],
+                backing: .buffered, defer: false)
+            window.title = "PSVR2 Player (preview)"
+            window.contentView = view
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(view)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.modifierFlags.contains(.command) {
+                return event
+            }
+            view.keyDown(with: event)
+            return nil
+        }
+        rightDragMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDragged) { event in
+            view.rightMouseDragged(with: event)
+            return nil
+        }
+
+        let screenNumVal = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
+        let displayID = CGDirectDisplayID(screenNumVal)
+        headsetDisplayID = displayID
+        if let mode = CGDisplayCopyDisplayMode(displayID) {
+            print("[display] Headset display refresh rate per CoreGraphics: \(mode.refreshRate) Hz, "
+                + "screen maxFPS: \(screen.maximumFramesPerSecond)")
+            renderer.setPanelRate(hz: mode.refreshRate > 0 ? mode.refreshRate : Double(screen.maximumFramesPerSecond))
+        }
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            if self.runningInPreview {
+                if Self.findVRScreen() != nil {
+                    self.renderer.overlay?.showOSD(
+                        "PS VR2 detected — restart the player to use the headset", duration: 3600)
+                } else if Self.vrDisplayIsMirrored() {
+                    self.renderer.overlay?.showOSD(
+                        "PS VR2 mirrors the monitor — set it to \u{201C}Extended display\u{201D} in Displays settings",
+                        duration: 3600)
+                }
+            }
+            guard let mode = CGDisplayCopyDisplayMode(self.headsetDisplayID) else { return }
+            self.renderer.setPanelRate(hz: mode.refreshRate)
+        }
+
+        if vrScreen != nil {
+            startWindowSweeper(vrScreen: screen)
+            usbTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                self?.checkUSBLink()
+            }
+        }
+
+        var linkOut: CVDisplayLink?
+        CVDisplayLinkCreateWithCGDisplay(displayID, &linkOut)
+        if let link = linkOut {
+            let pacer = FramePacer()
+            CVDisplayLinkSetOutputHandler(link) { [weak self] _, _, inOutputTime, _, _ in
+                let first = pacer.vsync(outputHostTime: inOutputTime.pointee.hostTime)
+                guard first else { return kCVReturnSuccess }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.renderer.displayOutputTime = pacer.takeOutputTime()
+                    self.playerView?.draw()
+                }
+                return kCVReturnSuccess
+            }
+            CVDisplayLinkStart(link)
+            cvLink = link
+        } else {
+            print("[display] !!! CVDisplayLink failed to create — falling back to the MTKView timer")
+            view.isPaused = false
+        }
+
+        if renderer.video == nil {
+            overlay.openPicker()
+        }
+
+        bridgePollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.checkBridgeLaunch()
+            self?.checkBridgeCommands()
+        }
+
+        print("[player] Controls: Space pause · Fn (PS5) 1× cam / 2× recenter / hold full recenter · R recenter")
+        print("[player]           ←/→ ±15s · Shift+←/→ prev/next video · ↑/↓ volume · Z zoom (or cam zoom)")
+        print("[player]           B cam · M cam mode · ,/. conv/depth · 9/0 brightness · F proj · G stereo · Q quit")
+    }
+
+    private func setupRemoteControlWindow(screen: NSScreen) {
+        guard let rc = RemoteControlWindow(screen: screen) else { return }
+        rc.onPrev = { [weak self] in self?.playPrev() }
+        rc.onNext = { [weak self] in self?.playNext(random: false) }
+        rc.onUIAction = { [weak self] action in self?.playerView?.perform(uiAction: action) }
+        rc.onTogglePassthrough = { [weak self] in self?.renderer?.togglePassthrough() }
+        rc.onToggleAudio = { [weak self] in self?.playerView?.toggleAudioTarget() }
+        rc.onStop = { [weak self] in self?.renderer?.stopVideo() }
+        rc.onRate = { [weak self] stars in
+            guard let self, let r = self.renderer else { return }
+            r.setRating(stars)
+            self.remoteControl?.updateStatus(renderer: r)
+        }
+        rc.onToggleFavorite = { [weak self] in
+            guard let self, let r = self.renderer else { return }
+            r.toggleFavorite()
+            self.remoteControl?.updateStatus(renderer: r)
+        }
+        rc.onCamZoom = { [weak self] in
+            guard let self, let r = self.renderer, let pt = r.passthrough else { return }
+            if !pt.active { r.togglePassthrough() }
+            let z = pt.cycleZoom()
+            r.overlay?.showOSD(String(format: "Cam Zoom %.2g×", z))
+            self.remoteControl?.updateStatus(renderer: r)
+        }
+        rc.onToggleFnMode = { [weak self] in
+            self?.toggleFnMode()
+        }
+        remoteControl = rc
+        rc.updateStatus(renderer: renderer)
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.remoteControl?.updateStatus(renderer: self.renderer)
+            self.syncNowPlayingState()
+        }
+    }
+
+    private func toggleFnMode() {
+        let mode = FnButtonModeStore.toggle()
+        remoteControl?.refreshFnModeTitle()
+        renderer?.overlay?.showOSD("Fn: \(mode.label)")
+        if let r = renderer {
+            remoteControl?.updateStatus(renderer: r)
+        }
+        print("[player] Fn button mode: \(mode.label)")
+    }
+
+    private func checkUSBLink() {
+        guard !usbRestarting, psvr2_link_lost() == 1, let renderer else { return }
+        usbRestarting = true
+        if renderer.fullPassthroughActive {
+            renderer.exitPassthrough(resumeIfPaused: true)
+        } else if renderer.passthrough?.active == true {
+            renderer.passthrough?.stop()
+        }
+        psvr2ControlQueue.async { [weak self] in
+            let ok = psvr2_restart() == 0
+            var calibration = [Float](repeating: 0, count: 8)
+            let haveCalibration = ok && psvr2_get_distortion_calibration(&calibration) == 0
+            if ok {
+                psvr2_set_brightness(HeadsetBrightness.value)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.usbRestarting = false
+                guard ok else { return }
+                print("[usb] PSVR2 reconnected, SLAM tracking restarted")
+                if haveCalibration {
+                    self.renderer.calibration = calibration
+                }
+                self.renderer.proximityEnabled = true
+            }
+        }
+    }
+
+    private func startWindowSweeper(vrScreen: NSScreen) {
+        let deskScreen = NSScreen.screens.first { $0 != vrScreen } ?? vrScreen
+        guard deskScreen != vrScreen else { return }
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? vrScreen.frame.height
+        func cgRect(_ f: NSRect) -> CGRect {
+            CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+        }
+        let sweeper = WindowSweeper(
+            vrFrame: cgRect(vrScreen.frame), targetFrame: cgRect(deskScreen.frame))
+        sweeper.onStray = { [weak self] name, moved in
+            if moved {
+                self?.renderer.overlay?.showOSD("Window \"\(name)\" moved to the monitor", duration: 4)
+                print("[sweeper] window \"\(name)\" moved from the headset screen to the monitor")
+            } else {
+                self?.renderer.overlay?.showOSD(
+                    "Window \"\(name)\" opened on the headset screen (see log)", duration: 6)
+                print("[sweeper] Window \"\(name)\" is on the headset screen. For auto-move, grant access:")
+                print("[sweeper] Settings → Privacy & Security → Accessibility → \"+\" → PSVR2Player.app")
+            }
+        }
+        sweeper.start()
+        self.sweeper = sweeper
+    }
+
+    private func showAccessHelper() {
+        window.level = .normal
+        guard accessHelperWindow == nil, let deskScreen = NSScreen.desktopScreen else { return }
+
+        let size = NSSize(width: 520, height: 150)
+        let frame = NSRect(
+            x: deskScreen.frame.midX - size.width / 2,
+            y: deskScreen.frame.midY - size.height / 2,
+            width: size.width, height: size.height)
+
+        let helper = NSWindow(
+            contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false,
+            screen: deskScreen)
+        helper.title = "GAV PSVR2 Player — Disk Access"
+        helper.level = .floating
+
+        let label = NSTextField(wrappingLabelWithString:
+            "Waiting for disk access.\n\n"
+            + "Allow access in the system prompt if it appeared. "
+            + "If there is no prompt, press the button below: \"Full Disk Access\" "
+            + "and the app folder will open. Add PSVR2Player.app with the \"+\" button, "
+            + "enable the toggle, then pick the disk again.")
+        label.frame = NSRect(x: 20, y: 60, width: size.width - 40, height: size.height - 76)
+        label.font = .systemFont(ofSize: 13)
+        helper.contentView?.addSubview(label)
+
+        let button = NSButton(title: "Open access settings", target: self,
+                              action: #selector(openFullDiskAccess))
+        button.frame = NSRect(x: 20, y: 16, width: 240, height: 32)
+        button.bezelStyle = .rounded
+        helper.contentView?.addSubview(button)
+
+        helper.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        accessHelperWindow = helper
+        print("[player] Access-waiting window opened on the monitor")
+    }
+
+    @objc private func openFullDiskAccess() {
+        if let url = URL(string:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+        print("[player] Full Disk Access → \"+\" → \(Bundle.main.bundleURL.path)")
+    }
+
+    private func hideAccessHelper() {
+        if let helper = accessHelperWindow {
+            helper.orderOut(nil)
+            accessHelperWindow = nil
+        }
+        window.level = .mainMenu + 1
+        window.orderFrontRegardless()
+        if let control = remoteControl?.window {
+            control.makeKeyAndOrderFront(nil)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            if let view = playerView {
+                window.makeFirstResponder(view)
+            }
+        }
+    }
+
+    private func activatePlayerForHeadset() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let control = remoteControl?.window {
+            control.makeKeyAndOrderFront(nil)
+        } else if let win = window {
+            win.makeKeyAndOrderFront(nil)
+            if let view = playerView {
+                win.makeFirstResponder(view)
+            }
+        }
+    }
+
+    private func syncNowPlayingState() {
+        guard let r = renderer else { return }
+        var np: [String: Any] = [
+            "passthrough": r.fullPassthroughActive,
+            "passthrough_peek": r.ctrlPeekActive,
+            "peek_opacity": Double(PeekOpacityStore.current),
+            "playlist_count": r.playlist.count,
+            "playlist_index": r.playlistIndex,
+            "auto_next": r.autoNext,
+            "fn_mode": FnButtonModeStore.current.rawValue,
+        ]
+        if let v = r.video {
+            np["file"] = v.url.isFileURL ? v.url.path : v.url.absoluteString
+            np["title"] = r.currentTitle ?? v.url.lastPathComponent
+            np["paused"] = v.player.rate == 0
+            let pos = v.player.currentTime().seconds
+            if pos.isFinite {
+                np["position"] = (pos * 10).rounded() / 10
+            }
+            if let item = v.player.currentItem, item.duration.isNumeric {
+                np["duration"] = (item.duration.seconds * 10).rounded() / 10
+            }
+        } else {
+            np["file"] = ""
+            np["title"] = ""
+            np["paused"] = true
+        }
+        PlayerBridgeSync.syncState(nowPlaying: np)
+    }
+
+    private func checkBridgeLaunch() {
+        guard let pending = PlayerBridgeSync.pollPendingLaunch(),
+              let target = pending.targetURL else { return }
+        if let lid = pending.launchID, lid == lastConsumedLaunchID { return }
+        lastConsumedLaunchID = pending.launchID
+        print("[bridge] received live launch request: \(pending.title ?? target.lastPathComponent)")
+        loadVideo(target, preConsumedBridge: pending)
+        activatePlayerForHeadset()
+    }
+
+    private func checkBridgeCommands() {
+        guard let cmd = PlayerBridgeSync.pollPendingCommand(),
+              let r = renderer else { return }
+        print("[bridge] received live command: \(cmd.action)")
+        switch cmd.action {
+        case "play_pause":
+            playerView?.perform(uiAction: .playPause)
+        case "seek_rel":
+            let rawDelta = (cmd.value as? NSNumber)?.doubleValue ?? 15.0
+            guard rawDelta.isFinite else { break }
+            let delta = max(-86400.0, min(86400.0, rawDelta))
+            if let p = r.video?.player {
+                let cur = p.currentTime().seconds
+                if cur.isFinite {
+                    let target = max(0, cur + delta)
+                    p.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                           toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
+                }
+            }
+        case "next":
+            playNext(random: false)
+            activatePlayerForHeadset()
+        case "prev":
+            playPrev()
+            activatePlayerForHeadset()
+        case "recenter":
+            r.tracker.requestRecenter()
+            r.overlay?.showOSD("Recentered")
+        case "full_recenter":
+            r.tracker.requestFullRecenter()
+            r.overlay?.showOSD("Centered on gaze direction")
+        case "toggle_passthrough":
+            r.togglePassthrough()
+        case "exit_passthrough":
+            if r.fullPassthroughActive {
+                r.exitPassthrough(resumeIfPaused: true)
+            }
+            activatePlayerForHeadset()
+        case "set_audio_target":
+            if let targetStr = cmd.value as? String, let target = AudioTarget(rawValue: targetStr) {
+                AudioTargetStore.current = target
+                r.video?.applyAudioRouting()
+                r.overlay?.showOSD("Audio: \(target.label)")
+            } else {
+                playerView?.toggleAudioTarget()
+            }
+        case "toggle_fn_mode":
+            toggleFnMode()
+        case "set_peek_opacity":
+            let parsedVal: Float?
+            if let num = cmd.value as? NSNumber {
+                parsedVal = num.floatValue
+            } else if let s = cmd.value as? String, let d = Float(s) {
+                parsedVal = d
+            } else {
+                parsedVal = nil
+            }
+            if let val = parsedVal, val.isFinite {
+                PeekOpacityStore.current = val
+                let pct = Int((PeekOpacityStore.current * 100).rounded())
+                if !r.fullPassthroughActive {
+                    r.overlay?.showOSD("Peek Ctrl: \(pct)%")
+                }
+                print("[passthrough] Ctrl peek opacity: \(pct)%")
+            }
+        case "stop":
+            if r.fullPassthroughActive {
+                r.exitPassthrough(resumeIfPaused: false)
+            }
+            r.stopVideo()
+            activatePlayerForHeadset()
+        default:
+            break
+        }
+        syncNowPlayingState()
+        remoteControl?.updateStatus(renderer: r)
+    }
+
+    func openPlaylistEntry(at index: Int) {
+        guard let renderer, index >= 0, index < renderer.playlist.count else { return }
+        renderer.playlistIndex = index
+        let entry = renderer.playlist[index]
+        loadVideo(entry.url, overrideEntry: entry)
+    }
+
+    private func siblingVideos(around url: URL) -> (files: [URL], index: Int)? {
+        guard url.isFileURL,
+              let siblings = try? VideoFileFilter.siblingVideos(around: url),
+              siblings.count > 1,
+              let idx = siblings.firstIndex(where: { $0.standardizedFileURL == url.standardizedFileURL }) else {
+            return nil
+        }
+        return (siblings, idx)
+    }
+
+    func playNext(random: Bool = false) {
+        guard let renderer else { return }
+        if renderer.playlist.isEmpty {
+            if let curURL = renderer.video?.url, let sib = siblingVideos(around: curURL) {
+                let nextIdx = random
+                    ? ((sib.index + Int.random(in: 1..<sib.files.count)) % sib.files.count)
+                    : ((sib.index + 1) % sib.files.count)
+                loadVideo(sib.files[nextIdx])
+                return
+            }
+            renderer.overlay?.showOSD("Queue is empty")
+            return
+        }
+        let nextIdx: Int
+        if random && renderer.playlist.count > 1 {
+            var cand = Int.random(in: 0..<renderer.playlist.count)
+            if cand == renderer.playlistIndex {
+                cand = (cand + 1) % renderer.playlist.count
+            }
+            nextIdx = cand
+        } else {
+            nextIdx = (max(-1, renderer.playlistIndex) + 1) % renderer.playlist.count
+        }
+        openPlaylistEntry(at: nextIdx)
+    }
+
+    func playPrev() {
+        guard let renderer else { return }
+        if renderer.playlist.isEmpty {
+            if let curURL = renderer.video?.url, let sib = siblingVideos(around: curURL) {
+                let prevIdx = (sib.index - 1 + sib.files.count) % sib.files.count
+                loadVideo(sib.files[prevIdx])
+                return
+            }
+            renderer.overlay?.showOSD("Queue is empty")
+            return
+        }
+        let prevIdx = (max(0, renderer.playlistIndex) - 1 + renderer.playlist.count) % renderer.playlist.count
+        openPlaylistEntry(at: prevIdx)
+    }
+
+    func loadVideo(_ url: URL,
+                   overrideEntry: PlaylistEntry? = nil,
+                   preConsumedBridge: PlayerBridgeSync.LaunchOverride? = nil) {
+        guard let renderer else { return }
+        if renderer.fullPassthroughActive {
+            renderer.exitPassthrough(resumeIfPaused: false)
+        }
+        renderer.autoPaused = false
+        renderer.pausedByPassthrough = false
+        renderer.stopWallVideos()
+        renderer.video?.stop()
+        renderer.loopA = nil
+        renderer.loopB = nil
+
+        let bridgeOverride = preConsumedBridge ?? PlayerBridgeSync.consumeLaunchOverride(for: url)
+        if let lid = bridgeOverride?.launchID {
+            lastConsumedLaunchID = lid
+        }
+        if let audioPref = bridgeOverride?.audioTarget {
+            AudioTargetStore.current = audioPref
+        }
+        if let peekPref = bridgeOverride?.peekOpacity {
+            PeekOpacityStore.current = peekPref
+        }
+
+        if let ov = bridgeOverride, !ov.playlist.isEmpty {
+            renderer.playlist = ov.playlist
+            renderer.autoNext = ov.autoNext
+            renderer.playlistIndex = ov.playlist.firstIndex(where: {
+                $0.url.standardizedFileURL == url.standardizedFileURL || $0.url.absoluteString == url.absoluteString
+            }) ?? 0
+        } else if !renderer.playlist.isEmpty, overrideEntry == nil {
+            if let idx = renderer.playlist.firstIndex(where: {
+                $0.url.standardizedFileURL == url.standardizedFileURL || $0.url.absoluteString == url.absoluteString
+            }) {
+                renderer.playlistIndex = idx
+            }
+        }
+
+        let vs = VideoSource(url: url, device: renderer.device)
+        vs.onUnsupported = { [weak renderer] message in
+            renderer?.overlay?.showOSD(message, duration: 8)
+        }
+        vs.onPlaybackEnded = { [weak self, weak renderer] in
+            guard let self, let renderer else { return }
+            if renderer.autoNext && renderer.playlist.count > 1 {
+                self.playNext(random: false)
+            }
+        }
+        vs.applyAudioRouting()
+        if let saved = (UserDefaults.standard.object(forKey: "volume") as? NSNumber)?.floatValue, saved.isFinite {
+            let clamped = max(0, min(1, saved))
+            vs.player.volume = clamped
+            renderer.masterVolume = clamped
+        }
+        renderer.video = vs
+        renderer.currentTitle = bridgeOverride?.title ?? overrideEntry?.title ?? url.lastPathComponent
+        renderer.overlay?.setCurrentFile(url)
+
+        let seededChapters = bridgeOverride?.chapters ?? overrideEntry?.chapters ?? []
+        let seededBookmarks = bridgeOverride?.bookmarks ?? overrideEntry?.bookmarks ?? []
+        renderer.chapters = seededChapters
+        LibraryFeedbackStore.seedFromLaunch(
+            url: url,
+            favorite: bridgeOverride?.favorite ?? overrideEntry?.favorite,
+            rating: bridgeOverride?.rating ?? overrideEntry?.rating,
+            bookmarks: seededBookmarks)
+        renderer.bookmarks = LibraryFeedbackStore.bookmarks(for: url)
+
+        renderer.detection = PlaybackConfig.detect(from: url.lastPathComponent)
+        let remembered = FormatStore.config(for: url)
+        renderer.hasManualFormatOverride = remembered != nil
+        var initialConfig = remembered ?? renderer.detection.config
+
+        func applyFormatOverrides(proj: Projection?, stereo: StereoLayout?, fov: Float?, flip: Float?,
+                                  depth: Float?, zoom: Float?, pitchDeg: Float?, spatial: Bool?) {
+            if let p = proj {
+                initialConfig.projection = p
+                renderer.detection.projectionFromName = true
+            }
+            if let s = stereo {
+                initialConfig.stereo = s
+                renderer.detection.stereoFromName = true
+            }
+            if let fov {
+                initialConfig.fisheyeFovDeg = fov
+                renderer.detection.config.fisheyeFovDeg = fov
+            }
+            if let flip {
+                initialConfig.flipV = flip
+                renderer.detection.config.flipV = flip
+            }
+            if let depth {
+                initialConfig.depth = depth
+                renderer.detection.config.depth = depth
+            }
+            if let zoom {
+                initialConfig.zoom = zoom
+                renderer.detection.config.zoom = zoom
+            }
+            if let pitchDeg {
+                initialConfig.pitchDeg = pitchDeg
+                renderer.detection.config.pitchDeg = pitchDeg
+            }
+            if let spatial {
+                initialConfig.spatialAudio = spatial
+                renderer.detection.config.spatialAudio = spatial
+            }
+        }
+
+        if let pe = overrideEntry {
+            applyFormatOverrides(proj: pe.projection, stereo: pe.stereo, fov: pe.fisheyeFovDeg, flip: pe.flipV,
+                                 depth: pe.depth, zoom: pe.zoom, pitchDeg: pe.pitchDeg, spatial: pe.spatialAudio)
+        }
+        if let ov = bridgeOverride {
+            applyFormatOverrides(proj: ov.projection, stereo: ov.stereo, fov: ov.fisheyeFovDeg, flip: ov.flipV,
+                                 depth: ov.depth, zoom: ov.zoom, pitchDeg: ov.pitchDeg, spatial: ov.spatialAudio)
+        }
+        renderer.config = initialConfig
+        renderer.tracker.basePitchDeg = initialConfig.pitchDeg
+
+        // Track metadata arrives later and fills in what the name left open
+        vs.onFormatMetadata = { [weak renderer, weak vs] projectionKind, viewPacking, multiview in
+            guard let renderer, let vs, renderer.video === vs else { return }
+            let manual = renderer.hasManualFormatOverride || renderer.config != renderer.detection.config
+            guard renderer.detection.apply(
+                projectionKind: projectionKind, viewPacking: viewPacking, multiview: multiview),
+                !manual else { return }
+            renderer.config = renderer.detection.config
+            print("[player] Format from track metadata: \(renderer.config.projection.label), "
+                + "\(renderer.config.stereo.label)")
+        }
+        renderer.playbackRate = 1.0
+
+        var resumeTarget: Double? = ResumeStore.position(for: url)
+        if bridgeOverride?.resetResume == true {
+            ResumeStore.set(nil, for: url)
+            resumeTarget = nil
+        } else if let overrideResume = bridgeOverride?.resumeSeconds {
+            resumeTarget = overrideResume
+        }
+        var bannerSubtitle: String?
+        if let resume = resumeTarget, resume.isFinite, resume > 15 {
+            vs.player.seek(to: CMTime(seconds: resume, preferredTimescale: 600),
+                           toleranceBefore: .zero, toleranceAfter: .zero)
+            let ts = FormatHelpers.formatDuration(resume)
+            bannerSubtitle = "Resumed from \(ts)"
+            print("[player] resuming from \(ts)")
+        } else if !url.isFileURL {
+            bannerSubtitle = "🌐 Streaming"
+        }
+
+        vs.player.rate = renderer.playbackRate
+        renderer.overlay?.refreshControls()
+        renderer.showVideoInfoBanner(isPaused: false, subtitle: bannerSubtitle, holdDuration: 3.4)
+        vs.onDurationLoaded = { [weak self, weak renderer, weak vs] _ in
+            guard let self, let renderer, let vs, renderer.video === vs else { return }
+            renderer.showVideoInfoBanner(isPaused: vs.player.rate == 0, subtitle: bannerSubtitle, holdDuration: 3.2)
+            self.remoteControl?.updateStatus(renderer: renderer)
+            self.syncNowPlayingState()
+        }
+        syncNowPlayingState()
+        remoteControl?.updateStatus(renderer: renderer)
+        let config = renderer.config
+        print("[player] File: \(renderer.currentTitle ?? url.lastPathComponent)")
+        print("[player] Projection: \(config.projection.label), \(config.stereo.label)"
+            + (config.projection == .fisheye ? ", FOV \(config.fisheyeFovDeg)°" : "")
+            + (remembered != nil ? " (remembered manual choice)" : ""))
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        bridgePollTimer?.invalidate()
+        bridgePollTimer = nil
+        statusTimer?.invalidate()
+        statusTimer = nil
+        usbTimer?.invalidate()
+        usbTimer = nil
+        sweeper?.stop()
+        sweeper = nil
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        if let rightDragMonitor {
+            NSEvent.removeMonitor(rightDragMonitor)
+            self.rightDragMonitor = nil
+        }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
+        remoteControl?.cleanup()
+        renderer?.stopWallVideos()
+        renderer?.video?.savePosition()
+        renderer?.video?.stop()
+        renderer?.overlay?.hide()
+        if let link = cvLink {
+            CVDisplayLinkStop(link)
+            cvLink = nil
+        }
+        renderer?.passthrough?.stopAndWait()
+        psvr2_stop()
+    }
+}

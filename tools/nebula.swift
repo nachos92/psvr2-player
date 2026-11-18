@@ -8,11 +8,28 @@ import CoreImage
 import Foundation
 import simd
 
-let W = CommandLine.arguments.count > 1 ? Int(CommandLine.arguments[1])! : 8192
+func exitWithUsage(_ msg: String) -> Never {
+    FileHandle.standardError.write(Data("\(msg)\nUsage: swift -O nebula.swift <width> <out.jpg> [variant]\n".utf8))
+    exit(2)
+}
+
+let W: Int = {
+    guard CommandLine.arguments.count > 1 else { return 8192 }
+    guard let w = Int(CommandLine.arguments[1]), w >= 64, w % 2 == 0 else {
+        exitWithUsage("Invalid width: \(CommandLine.arguments[1])")
+    }
+    return w
+}()
 let H = W / 2
 let outPath = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "nebula.jpg"
 // Variant number: shifts the noise domain — same style, different pattern
-let variant = CommandLine.arguments.count > 3 ? Float(CommandLine.arguments[3])! : 0
+let variant: Float = {
+    guard CommandLine.arguments.count > 3 else { return 0 }
+    guard let v = Float(CommandLine.arguments[3]), v.isFinite else {
+        exitWithUsage("Invalid variant: \(CommandLine.arguments[3])")
+    }
+    return v
+}()
 let seedOff = SIMD3<Float>(variant * 37.31, variant * 61.77, variant * 23.19)
 
 // MARK: - Noise
