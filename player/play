@@ -1,0 +1,30 @@
+#!/bin/zsh
+# Launch the player as a standalone application (via open), not as a child
+# process of the terminal. This matters for external-disk access: otherwise
+# macOS considers the terminal "responsible" and requests permissions on its behalf.
+# The application log is streamed here as well: without a terminal on stdout
+# the player writes it to ~/Library/Logs/PSVR2Player.log (see main.swift).
+cd "$(dirname "$0")"
+
+APP="$PWD/PSVR2Player.app"
+BIN="$APP/Contents/MacOS/psvr2player"
+LOG="$HOME/Library/Logs/PSVR2Player.log"
+
+if [[ ! -x "$BIN" ]]; then
+	echo "No built application. Run: make" >&2
+	exit 1
+fi
+
+: > "$LOG"
+open -a "$APP" --args "$@" || exit 1
+
+# Show the log while the application is running (-F: the player truncates
+# the file on startup)
+tail -F "$LOG" 2>/dev/null &
+TAIL_PID=$!
+trap 'kill $TAIL_PID 2>/dev/null' EXIT INT TERM
+
+sleep 1
+while pgrep -qf "PSVR2Player.app/Contents/MacOS/psvr2player"; do
+	sleep 1
+done
