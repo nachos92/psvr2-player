@@ -54,6 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var recentBridgeURLKeys: Set<String> = []
     private var recentBridgeLaunchTime: CFTimeInterval = 0
     private var videoURL: URL?
+    private var loadGeneration: UInt64 = 0
+    private var consecutiveUnplayableSkips = 0
+    private var unplayableSkipDirection = 1
 
     init(videoURL: URL?) {
         self.videoURL = videoURL
@@ -306,7 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             loadVideo(target, preConsumedBridge: pending)
         }
 
-        if renderer.video == nil {
+        if loadGeneration == 0 && renderer.video == nil {
             overlay.openPicker()
         }
 
@@ -324,8 +327,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupRemoteControlWindow(screen: NSScreen) {
         guard let rc = RemoteControlWindow(screen: screen) else { return }
-        rc.onPrev = { [weak self] in self?.playPrev() }
-        rc.onNext = { [weak self] in self?.playNext(random: false) }
+        rc.onPrev = { [weak self] in
+            guard let self else { return }
+            self.playPrev()
+            self.remoteControl?.updateStatus(renderer: self.renderer)
+        }
+        rc.onNext = { [weak self] in
+            guard let self else { return }
+            self.playNext(random: false)
+            self.remoteControl?.updateStatus(renderer: self.renderer)
+        }
         rc.onUIAction = { [weak self] action in self?.playerView?.perform(uiAction: action) }
         rc.onTogglePassthrough = { [weak self] in self?.renderer?.togglePassthrough() }
         rc.onToggleAudio = { [weak self] in self?.playerView?.toggleAudioTarget() }
@@ -347,8 +358,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             r.overlay?.showOSD(String(format: "Cam Zoom %.2g×", z))
             self.remoteControl?.updateStatus(renderer: r)
         }
+        rc.onCycleSharpness = { [weak self] in
+            guard let self, let r = self.renderer else { return }
+            r.cycleSharpness()
+            self.remoteControl?.updateStatus(renderer: r)
+        }
         rc.onToggleFnMode = { [weak self] in
             self?.toggleFnMode()
+        }
+        rc.onFixHev1 = { [weak self] in
+            self?.fixCurrentHev1Video()
         }
         remoteControl = rc
         rc.updateStatus(renderer: renderer)
@@ -359,6 +378,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         statusTimer = timer
+    }
+
+    private func fixCurrentHev1Video() {
+        guard let renderer, let v = renderer.video, v.url.isFileURL else { return }
+        let fileURL = v.url
+        let entry: PlaylistEntry? = (renderer.playlistIndex >= 0 && renderer.playlistIndex < renderer.playlist.count)
+            ? renderer.playlist[renderer.playlistIndex]
+            : nil
+
+        remoteControl?.setFixHev1Busy(true)
+        renderer.overlay?.showOSD("Fixing hev1 → hvc1…", duration: 10)
+        // Release AVFoundation file handles before patching/remuxing on disk.
+        renderer.stopWallVideos()
+        v.stop()
+        renderer.video = nil
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = HevcTagFixer.fix(url: fileURL)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.remoteControl?.setFixHev1Busy(false)
+                switch res {
+                case .alreadySupported:
+                    print("[video] hev1 fix: already supported, reloading")
+                    self.loadVideo(fileURL, overrideEntry: entry)
+                case .patchedInPlace(let fixedURL, let detail):
+                    print("[video] hev1 → hvc1 patched in place (\(detail)): \(fixedURL.lastPathComponent)")
+                    self.renderer?.overlay?.showOSD("Fixed hev1 → hvc1 (\(detail))")
+                    self.loadVideo(fixedURL, overrideEntry: entry)
+                case .remuxed(let outURL):
+                    print("[video] hev1 remuxed to: \(outURL.lastPathComponent)")
+                    self.renderer?.overlay?.showOSD("Remuxed to \(outURL.lastPathComponent)")
+                    self.loadVideo(outURL, overrideEntry: entry)
+                case .failed(let err):
+                    print("[video] hev1 fix failed: \(err)")
+                    self.renderer?.overlay?.showOSD("Fix failed: \(err)", duration: 6)
+                    self.loadVideo(fileURL, overrideEntry: entry)
+                }
+            }
+        }
     }
 
     private func toggleFnMode() {
@@ -629,11 +688,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         remoteControl?.updateStatus(renderer: r)
     }
 
-    func openPlaylistEntry(at index: Int) {
+    func openPlaylistEntry(at index: Int, skipDirection: Int = 0) {
         guard let renderer, index >= 0, index < renderer.playlist.count else { return }
         renderer.playlistIndex = index
         let entry = renderer.playlist[index]
-        loadVideo(entry.url, overrideEntry: entry)
+        loadVideo(entry.url, overrideEntry: entry, skipDirection: skipDirection)
     }
 
     private func siblingVideos(around url: URL) -> (files: [URL], index: Int)? {
@@ -648,19 +707,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func playNext(random: Bool = false) {
         guard let renderer else { return }
-        if renderer.playlist.isEmpty {
+        if renderer.playlist.count <= 1 {
             if let curURL = renderer.video?.url, let sib = siblingVideos(around: curURL) {
                 let nextIdx = random
                     ? ((sib.index + Int.random(in: 1..<sib.files.count)) % sib.files.count)
                     : ((sib.index + 1) % sib.files.count)
-                loadVideo(sib.files[nextIdx])
+                loadVideo(sib.files[nextIdx], skipDirection: 1)
                 return
             }
             renderer.overlay?.showOSD("Queue is empty")
             return
         }
         let nextIdx: Int
-        if random && renderer.playlist.count > 1 {
+        if random {
             var cand = Int.random(in: 0..<renderer.playlist.count)
             if cand == renderer.playlistIndex {
                 cand = (cand + 1) % renderer.playlist.count
@@ -669,28 +728,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             nextIdx = (max(-1, renderer.playlistIndex) + 1) % renderer.playlist.count
         }
-        openPlaylistEntry(at: nextIdx)
+        openPlaylistEntry(at: nextIdx, skipDirection: 1)
     }
 
     func playPrev() {
         guard let renderer else { return }
-        if renderer.playlist.isEmpty {
+        if renderer.playlist.count <= 1 {
             if let curURL = renderer.video?.url, let sib = siblingVideos(around: curURL) {
                 let prevIdx = (sib.index - 1 + sib.files.count) % sib.files.count
-                loadVideo(sib.files[prevIdx])
+                loadVideo(sib.files[prevIdx], skipDirection: -1)
                 return
             }
             renderer.overlay?.showOSD("Queue is empty")
             return
         }
         let prevIdx = (max(0, renderer.playlistIndex) - 1 + renderer.playlist.count) % renderer.playlist.count
-        openPlaylistEntry(at: prevIdx)
+        openPlaylistEntry(at: prevIdx, skipDirection: -1)
     }
 
     func loadVideo(_ url: URL,
                    overrideEntry: PlaylistEntry? = nil,
-                   preConsumedBridge: PlayerBridgeSync.LaunchOverride? = nil) {
+                   preConsumedBridge: PlayerBridgeSync.LaunchOverride? = nil,
+                   skipDirection: Int = 0) {
         guard let renderer else { return }
+        if skipDirection == 0 {
+            consecutiveUnplayableSkips = 0
+            unplayableSkipDirection = 1
+        } else {
+            unplayableSkipDirection = skipDirection
+        }
+        loadGeneration &+= 1
+        let gen = loadGeneration
+
         if renderer.fullPassthroughActive {
             renderer.exitPassthrough(resumeIfPaused: false)
         }
@@ -698,6 +767,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         renderer.pausedByPassthrough = false
         renderer.stopWallVideos()
         renderer.video?.stop()
+        renderer.video = nil
         renderer.loopA = nil
         renderer.loopB = nil
 
@@ -788,10 +858,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         renderer.tracker.basePitchDeg = initialConfig.pitchDeg
         renderer.playbackRate = 1.0
 
-        let vs = VideoSource(url: effectiveURL, device: renderer.device, spatialAudio: initialConfig.spatialAudio)
-        vs.onUnsupported = { [weak renderer] message in
-            renderer?.overlay?.showOSD(message, duration: 8)
+        let displayTitle = bridgeOverride?.title ?? overrideEntry?.title ?? effectiveURL.lastPathComponent
+        renderer.currentTitle = displayTitle
+
+        if let cachedReason = UnplayableStore.reasonIfMarkedUnplayable(for: effectiveURL) {
+            handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: cachedReason, generation: gen)
+            return
         }
+
+        if effectiveURL.isFileURL {
+            let resolvedConfig = initialConfig
+            remoteControl?.updateStatus(renderer: renderer)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let reason = await VideoPreflight.checkPlayability(url: effectiveURL)
+                await MainActor.run { [weak self] in
+                    guard let self, self.loadGeneration == gen else { return }
+                    if let reason {
+                        UnplayableStore.markUnplayable(effectiveURL, reason: reason)
+                        self.handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: reason, generation: gen)
+                        return
+                    }
+                    self.consecutiveUnplayableSkips = 0
+                    self.startPlayback(
+                        effectiveURL: effectiveURL,
+                        displayTitle: displayTitle,
+                        overrideEntry: overrideEntry,
+                        bridgeOverride: bridgeOverride,
+                        initialConfig: resolvedConfig,
+                        remembered: remembered)
+                }
+            }
+            return
+        }
+
+        consecutiveUnplayableSkips = 0
+        startPlayback(
+            effectiveURL: effectiveURL,
+            displayTitle: displayTitle,
+            overrideEntry: overrideEntry,
+            bridgeOverride: bridgeOverride,
+            initialConfig: initialConfig,
+            remembered: remembered)
+    }
+
+    private func handleUnplayableVideo(url: URL, title: String, reason: String, generation: UInt64) {
+        guard let renderer, loadGeneration == generation else { return }
+        renderer.stopWallVideos()
+        renderer.video?.stop()
+        renderer.video = nil
+        print("[video] UNPLAYABLE (\(reason)): \(url.lastPathComponent)")
+
+        consecutiveUnplayableSkips += 1
+        let candidatesCount: Int = renderer.playlist.count > 1
+            ? renderer.playlist.count
+            : (siblingVideos(around: url)?.files.count ?? 1)
+
+        if candidatesCount <= 1 || consecutiveUnplayableSkips >= candidatesCount {
+            consecutiveUnplayableSkips = 0
+            let detail = "\(title) — \(reason). Nessun altro video riproducibile."
+            remoteControl?.showAlert(title: "⚠️ Video non riproducibile", detail: detail, duration: 14)
+            renderer.overlay?.showOSD("⚠️ \(title): \(reason)", duration: 7)
+            renderer.overlay?.openPicker()
+            syncNowPlayingState()
+            remoteControl?.updateStatus(renderer: renderer)
+            return
+        }
+
+        let detail = "\(title) — \(reason) · Passo al video successivo"
+        remoteControl?.showAlert(title: "⚠️ Video non riproducibile (saltato)", detail: detail, duration: 12)
+        renderer.overlay?.showOSD("⚠️ Saltato: \(title) (\(reason))", duration: 5.5)
+        advanceAfterUnplayable(from: url)
+    }
+
+    private func advanceAfterUnplayable(from url: URL) {
+        guard let renderer else { return }
+        let dir = unplayableSkipDirection >= 0 ? 1 : -1
+
+        if renderer.playlist.count > 1 {
+            let count = renderer.playlist.count
+            let start = max(0, renderer.playlistIndex)
+            for step in 1..<count {
+                let idx = ((start + step * dir) % count + count) % count
+                let entry = renderer.playlist[idx]
+                if UnplayableStore.reasonIfMarkedUnplayable(for: entry.url) == nil {
+                    openPlaylistEntry(at: idx, skipDirection: dir)
+                    return
+                }
+            }
+        } else if let sib = siblingVideos(around: url) {
+            let count = sib.files.count
+            for step in 1..<count {
+                let idx = ((sib.index + step * dir) % count + count) % count
+                let cand = sib.files[idx]
+                if UnplayableStore.reasonIfMarkedUnplayable(for: cand) == nil {
+                    loadVideo(cand, skipDirection: dir)
+                    return
+                }
+            }
+        }
+
+        consecutiveUnplayableSkips = 0
+        remoteControl?.showAlert(
+            title: "⚠️ Video non riproducibile",
+            detail: "Tutti i video nella coda risultano non riproducibili su macOS.",
+            duration: 14)
+        renderer.overlay?.showOSD("⚠️ Nessun video riproducibile in coda", duration: 7)
+        renderer.overlay?.openPicker()
+        syncNowPlayingState()
+        remoteControl?.updateStatus(renderer: renderer)
+    }
+
+    private func startPlayback(effectiveURL: URL,
+                               displayTitle: String,
+                               overrideEntry: PlaylistEntry?,
+                               bridgeOverride: PlayerBridgeSync.LaunchOverride?,
+                               initialConfig: PlaybackConfig,
+                               remembered: PlaybackConfig?) {
+        guard let renderer else { return }
+        let gen = loadGeneration
+        let vs = VideoSource(url: effectiveURL, device: renderer.device, spatialAudio: initialConfig.spatialAudio)
+        let handleRuntimeFailure: (String) -> Void = { [weak self, weak vs] reason in
+            guard let self, let vs, self.renderer?.video === vs, self.loadGeneration == gen else { return }
+            UnplayableStore.markUnplayable(effectiveURL, reason: reason)
+            self.handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: reason, generation: gen)
+        }
+        vs.onUnsupported = handleRuntimeFailure
+        vs.onFailed = handleRuntimeFailure
         vs.onPlaybackEnded = { [weak self, weak renderer] in
             guard let self, let renderer else { return }
             if renderer.autoNext && renderer.playlist.count > 1 {
@@ -808,7 +1000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if initialConfig.projection == .wall {
             renderer.syncWallVideos()
         }
-        renderer.currentTitle = bridgeOverride?.title ?? overrideEntry?.title ?? effectiveURL.lastPathComponent
+        renderer.currentTitle = displayTitle
         renderer.overlay?.setCurrentFile(effectiveURL)
 
         let seededChapters = bridgeOverride?.chapters ?? overrideEntry?.chapters ?? []
@@ -863,7 +1055,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncNowPlayingState()
         remoteControl?.updateStatus(renderer: renderer)
         let config = renderer.config
-        print("[player] File: \(renderer.currentTitle ?? effectiveURL.lastPathComponent)")
+        print("[player] File: \(displayTitle)")
         print("[player] Projection: \(config.projection.label), \(config.stereo.label)"
             + (config.projection == .fisheye ? ", FOV \(config.fisheyeFovDeg)°" : "")
             + (remembered != nil ? " (remembered manual choice)" : ""))

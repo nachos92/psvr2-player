@@ -116,6 +116,49 @@ struct TestRunner {
         check(matched?.candidateKeys.contains(PlayerBridgeSync.canonicalKey(for: realTarget)) == true,
               "candidateKeys includes canonical target_file")
 
+        // 5. HevcTagFixer: synthetic MP4 stsd/hev1/hvcC with SPS+PPS -> patched to hvc1
+        func makeBox(_ type: String, payload: Data) -> Data {
+            var d = Data()
+            var len = UInt32(8 + payload.count).bigEndian
+            d.append(Data(bytes: &len, count: 4))
+            d.append(Data(type.utf8))
+            d.append(payload)
+            return d
+        }
+        var hvccWithParams = Data(repeating: 0, count: 23)
+        hvccWithParams[22] = 2 // numOfArrays = 2 (SPS=33, PPS=34)
+        hvccWithParams.append(contentsOf: [33, 0, 1, 0, 2, 0xAA, 0xBB])
+        hvccWithParams.append(contentsOf: [34, 0, 1, 0, 2, 0xCC, 0xDD])
+        var visualEntry = Data(repeating: 0, count: 78) // 8 header-less entry body + 70 VisualSampleEntry fields
+        visualEntry.append(makeBox("hvcC", payload: hvccWithParams))
+        let hev1Box = makeBox("hev1", payload: visualEntry)
+        var stsdPayload = Data([0, 0, 0, 0, 0, 0, 0, 1]) // version/flags + count=1
+        stsdPayload.append(hev1Box)
+        let moov = makeBox("moov", payload: makeBox("trak", payload: makeBox("mdia", payload: makeBox("minf", payload: makeBox("stbl", payload: makeBox("stsd", payload: stsdPayload))))))
+        let mp4URL = tmpDir.appendingPathComponent("test_hev1.mp4")
+        try moov.write(to: mp4URL)
+        check(HevcTagFixer.quickInspectUnplayable(url: mp4URL) != nil, "quickInspectUnplayable detects hev1 before playback")
+        let fixRes = HevcTagFixer.fix(url: mp4URL)
+        if case .patchedInPlace(let u, _) = fixRes {
+            check(u == mp4URL, "HevcTagFixer patched in place")
+        } else {
+            check(false, "Expected patchedInPlace, got \(fixRes)")
+        }
+        let patchedData = try Data(contentsOf: mp4URL)
+        check(String(data: patchedData, encoding: .isoLatin1)?.contains("hvc1") == true, "hev1 replaced with hvc1")
+        check(HevcTagFixer.quickInspectUnplayable(url: mp4URL) == nil, "quickInspectUnplayable passes after hvc1 fix")
+        check(HevcTagFixer.fix(url: mp4URL) == .alreadySupported, "re-running HevcTagFixer reports alreadySupported")
+
+        // 6. UnplayableStore marks, detects file changes, and clears cleanly
+        let badClip = tmpDir.appendingPathComponent("bad_codec.mp4")
+        try Data("bad".utf8).write(to: badClip)
+        defer { UnplayableStore.clear(for: badClip) }
+        check(UnplayableStore.reasonIfMarkedUnplayable(for: badClip) == nil, "unmarked clip returns nil")
+        UnplayableStore.markUnplayable(badClip, reason: "Codec hev1 non supportato")
+        check(UnplayableStore.reasonIfMarkedUnplayable(for: badClip) == "Codec hev1 non supportato", "marked clip persists reason")
+        try Data("fixed longer file".utf8).write(to: badClip)
+        check(UnplayableStore.reasonIfMarkedUnplayable(for: badClip) == nil, "modified file size auto-invalidates unplayable mark")
+
         print("Swift unit tests passed!")
     }
 }

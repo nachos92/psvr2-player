@@ -94,6 +94,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     var calibration: [Float]
     var chromaticEnabled = true
     var scanlineEnabled = true
+    var sharpnessMode: SharpnessMode = SharpnessStore.current
     var overlay: UIOverlay?
     var playbackRate: Float = 1.0
 
@@ -472,19 +473,24 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func attachWallCompanions(mainV: VideoSource, leftURL: URL, rightURL: URL) {
-        let vl = VideoSource(url: leftURL, device: device, isWallCompanion: true)
+        let safeLeft = (UnplayableStore.reasonIfMarkedUnplayable(for: leftURL) == nil
+            && HevcTagFixer.quickInspectUnplayable(url: leftURL) == nil) ? leftURL : mainV.url
+        let safeRight = (UnplayableStore.reasonIfMarkedUnplayable(for: rightURL) == nil
+            && HevcTagFixer.quickInspectUnplayable(url: rightURL) == nil) ? rightURL : mainV.url
+
+        let vl = VideoSource(url: safeLeft, device: device, isWallCompanion: true)
         vl.applyAudioRouting()
         vl.player.volume = 0.0
-        if leftURL == mainV.url {
+        if safeLeft == mainV.url {
             vl.player.seek(to: CMTime(seconds: 60, preferredTimescale: 600))
         }
         vl.player.rate = playbackRate
         wallLeftVideo = vl
 
-        let vr = VideoSource(url: rightURL, device: device, isWallCompanion: true)
+        let vr = VideoSource(url: safeRight, device: device, isWallCompanion: true)
         vr.applyAudioRouting()
         vr.player.volume = 0.0
-        if rightURL == mainV.url {
+        if safeRight == mainV.url {
             vr.player.seek(to: CMTime(seconds: 180, preferredTimescale: 600))
         }
         vr.player.rate = playbackRate
@@ -601,6 +607,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         config.pitchDeg = steps[(idx + 1) % steps.count]
         overlay?.showOSD(String(format: "Bed Mode: %+.0f°", config.pitchDeg))
         overlay?.redrawSoon()
+    }
+
+    func cycleSharpness() {
+        let next = SharpnessStore.cycle()
+        sharpnessMode = next
+        overlay?.showOSD("Focus: \(next.label)")
+        overlay?.redrawSoon()
+        print("[player] sweet-spot focus: \(next.label)")
     }
 
     // Anchor the panel in front of the current gaze (keeping the horizon)
@@ -861,7 +875,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 wallRightVideo?.textureY != nil ? 1 : 0,
                 (wallLeftVideo?.isBGRA ?? false) ? 1 : 0,
                 (wallRightVideo?.isBGRA ?? false) ? 1 : 0),
-            p8: SIMD4(passthrough?.zoom ?? 1.0, passthroughOpacity, 0, 0))
+            p8: SIMD4(passthrough?.zoom ?? 1.0, passthroughOpacity, env != nil ? 0 : sharpnessMode.strength, 0))
 
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&uni, length: MemoryLayout<ShaderUniforms>.stride, index: 0)

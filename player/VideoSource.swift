@@ -114,6 +114,8 @@ final class VideoSource {
     private(set) var naturalAspect: Float = 16.0 / 9.0
     private(set) var durationSeconds: Double?
     private(set) var audioDeviceID: AudioDeviceID?
+    private(set) var audioRouteLabel: String = AudioTargetStore.current.label
+    private(set) var unsupportedCodec: String?
     private var endObserver: NSObjectProtocol?
     private var rateObserver: NSKeyValueObservation?
     private var itemStatusObserver: NSKeyValueObservation?
@@ -126,6 +128,7 @@ final class VideoSource {
     let url: URL
     let isWallCompanion: Bool
     var onUnsupported: ((String) -> Void)?
+    var onFailed: ((String) -> Void)?
     var onPlaybackEnded: (() -> Void)?
     var onDurationLoaded: ((Double) -> Void)?
     // Format hints found in the track: ProjectionKind, ViewPackingKind, MV-HEVC stereo pair
@@ -232,12 +235,16 @@ final class VideoSource {
                 print("[video] timeControlStatus=\(statusStr), rate=\(p.rate), t=\(String(format: "%.2f", p.currentTime().seconds))s")
                 _ = self
             }
-            itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { item, _ in
+            itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 switch item.status {
                 case .readyToPlay:
                     print("[video] item readyToPlay (dur=\(item.duration.isNumeric ? String(format: "%.1fs", item.duration.seconds) : "?"))")
                 case .failed:
-                    print("[video] item FAILED: \(item.error?.localizedDescription ?? "unknown error")")
+                    let msg = item.error?.localizedDescription ?? "Errore decodifica video"
+                    print("[video] item FAILED: \(msg)")
+                    DispatchQueue.main.async {
+                        self?.onFailed?(msg)
+                    }
                 default:
                     break
                 }
@@ -374,19 +381,22 @@ final class VideoSource {
                     + "decodable: \(decodable ? "yes" : "NO"), "
                     + "playable: \(playable ? "yes" : "NO")\(extra)")
 
-                if codec == "hev1" || !decodable {
+                if codec == "hev1" || !decodable || !playable {
                     let isHev1 = (codec == "hev1")
-                    let hint = isHev1
-                        ? "hev1 format is not supported by macOS. Remux losslessly:"
-                        : "Video track cannot be decoded. Remuxing may help:"
-                    print("[video] \(hint)")
+                    let reason = isHev1
+                        ? "Codec hev1 non supportato su macOS"
+                        : (!decodable ? "Codec \(codec) non decodificabile su macOS" : "Traccia video \(codec) non riproducibile")
+                    print("[video] \(reason)")
                     if self.url.isFileURL {
                         print("[video]   tools/fix-hev1 \"\(self.url.path)\"")
                     }
+                    let detectedCodec = codec
                     await MainActor.run { [weak self] in
-                        self?.onUnsupported?(isHev1
-                            ? "hev1 format not supported — remux needed (see log)"
-                            : "Video cannot be decoded (see log)")
+                        guard let self, !self.isStopped else { return }
+                        self.unsupportedCodec = detectedCodec
+                        self.gotAnyFrame = true
+                        self.player.pause()
+                        self.onUnsupported?(reason)
                     }
                 }
             } catch {
@@ -451,11 +461,13 @@ final class VideoSource {
         }
     }
 
-    func routeAudioToMac() {
+    func routeAudioToMac(fallbackReason: String? = nil, muted: Bool = false) {
         player.audioOutputDeviceUniqueID = nil
+        player.isMuted = muted
         audioDeviceID = nil
         hardwareVolumeSupported = nil
-        print("[audio] Audio routed to Mac default output")
+        audioRouteLabel = fallbackReason ?? AudioTarget.mac.label
+        print("[audio] Audio routed to Mac default output" + (muted ? " [MUTED]" : "") + (fallbackReason.map { " (\($0))" } ?? ""))
     }
 
     func routeAudioToHeadset() {
@@ -538,7 +550,26 @@ final class VideoSource {
             }
             let uidStr = uidErr == noErr ? (uid as String) : "?"
 
-            print("[audio] candidate PS VR2 device: \(nameStr) (id=\(id), uid=\(uidStr), transport='\(transStr)', outBytes=\(streamSize), alive=\(alive))")
+            var jackAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyJackIsConnected,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain)
+            var jack: UInt32 = 0
+            var jackSize = UInt32(MemoryLayout<UInt32>.size)
+            let hasJack = AudioObjectHasProperty(id, &jackAddr)
+                && AudioObjectGetPropertyData(id, &jackAddr, 0, nil, &jackSize, &jack) == noErr
+
+            var rateAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            var srate: Float64 = 0
+            var rateSize = UInt32(MemoryLayout<Float64>.size)
+            let hasRate = AudioObjectGetPropertyData(id, &rateAddr, 0, nil, &rateSize, &srate) == noErr
+
+            let jackDesc = hasJack ? "\(jack)" : "n/a"
+            let rateDesc = hasRate ? "\(Int(srate))Hz" : "?"
+            print("[audio] candidate PS VR2 device: \(nameStr) (id=\(id), uid=\(uidStr), transport='\(transStr)', outBytes=\(streamSize), alive=\(alive), jack=\(jackDesc), rate=\(rateDesc))")
 
             guard hasOutput, alive != 0, uidErr == noErr else {
                 continue
@@ -559,16 +590,18 @@ final class VideoSource {
         if let best = usbCandidate ?? otherCandidate {
             let t0 = CACurrentMediaTime()
             player.audioOutputDeviceUniqueID = best.uid
+            player.isMuted = false
             let dtMs = (CACurrentMediaTime() - t0) * 1000
             audioDeviceID = best.id
             hardwareVolumeSupported = nil
+            audioRouteLabel = AudioTarget.headset.label
             print(String(format: "[audio] Audio routed to headset: %@ (id=%u, uid=%@, transport='%@', dt=%.1fms)",
                          best.name, best.id, best.uid, Self.decodeFourCC(best.transport), dtMs))
             return
         }
 
-        print("[audio] No usable USB PS VR2 output found (outputs: \(allOutputs.joined(separator: ", "))) — using Mac default")
-        routeAudioToMac()
+        print("[audio] No usable USB PS VR2 output found (outputs: \(allOutputs.joined(separator: ", "))) — muting Mac speakers while Headset audio is selected")
+        routeAudioToMac(fallbackReason: "Muted (no VR jack/USB out)", muted: true)
     }
 
     private static let virtualMainVolume = AudioObjectPropertySelector(0x766D_7663) // 'vmvc'

@@ -63,7 +63,7 @@ final class UIOverlay {
         case cycleSpeed
         // Comfort & NSFW controls
         case toggleLoop, addBookmark, nextMarker, toggleFavorite
-        case depthDown, depthUp, cycleZoom, cycleBedPitch, toggleSpatial
+        case depthDown, depthUp, cycleZoom, cycleBedPitch, toggleSpatial, cycleSharpness
         // Queue / Library / Rating panel
         case showQueue, queueDone, queueUp, queueDown, queueNext, queueRandom, toggleAutoNext
         case setRating(Int), queueSelectPlaylist(Int), queueSelectMarker(Int)
@@ -358,6 +358,7 @@ final class UIOverlay {
             ("FOV −", .fovDown, false),
             ("FOV +", .fovUp, false),
             (cfg?.flipV ?? 1 < 0 ? "Flip: on" : "Flip: off", .toggleFlip, cfg?.flipV ?? 1 < 0),
+            ("✨ Focus: \(SharpnessStore.current.label)", .cycleSharpness, SharpnessStore.current != .off),
             (AudioTargetStore.current == .headset ? "🎧 Headset" : "🔊 Mac", .ui(.toggleAudioTarget), AudioTargetStore.current == .mac),
         ])
 
@@ -965,6 +966,10 @@ final class UIOverlay {
                 buildFormatButtons()
                 redrawSoon()
             }
+        case .cycleSharpness:
+            renderer?.cycleSharpness()
+            buildFormatButtons()
+            redrawSoon()
         case .showQueue:
             mode = .queue
             buildQueueButtons()

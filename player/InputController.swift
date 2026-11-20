@@ -31,6 +31,7 @@ enum KeyCode {
     static let minus: UInt16 = 27
     static let zero: UInt16 = 29
     static let rightBracket: UInt16 = 30
+    static let o: UInt16 = 31
     static let leftBracket: UInt16 = 33
     static let p: UInt16 = 35
     static let l: UInt16 = 37
@@ -44,6 +45,8 @@ enum KeyCode {
     static let escape: UInt16 = 53
     static let keypadPlus: UInt16 = 69
     static let keypadMinus: UInt16 = 78
+    static let pageUp: UInt16 = 116
+    static let pageDown: UInt16 = 121
     static let leftArrow: UInt16 = 123
     static let rightArrow: UInt16 = 124
     static let downArrow: UInt16 = 125
@@ -169,6 +172,8 @@ final class PlayerView: MTKView {
             r.config.spatialAudio.toggle()
             r.overlay?.showOSD("Spatial Audio: \(r.config.spatialAudio ? "ON" : "OFF")")
             r.overlay?.redrawSoon()
+        case KeyCode.o:
+            r.cycleSharpness()
         case KeyCode.k:
             r.addBookmarkAtCurrentTime()
         case KeyCode.j:
@@ -179,6 +184,10 @@ final class PlayerView: MTKView {
             r.toggleFavorite()
         case KeyCode.e:
             r.onPlayNext?(event.modifierFlags.contains(.shift))
+        case KeyCode.pageUp:
+            r.onPlayPrev?()
+        case KeyCode.pageDown:
+            r.onPlayNext?(false)
         case KeyCode.one: r.setRating(1)
         case KeyCode.two: r.setRating(2)
         case KeyCode.three: r.setRating(3)

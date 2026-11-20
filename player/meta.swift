@@ -359,6 +359,127 @@ enum PeekOpacityStore {
     }
 }
 
+// MARK: - Unplayable Video Store
+
+enum UnplayableStore {
+    private static let key = "unplayableVideos"
+    private static let lock = NSLock()
+
+    private static func fileFingerprint(for url: URL) -> (size: Int64, mtime: Double)? {
+        guard url.isFileURL else { return nil }
+        let path = url.standardizedFileURL.path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return (size, mtime)
+    }
+
+    static func reasonIfMarkedUnplayable(for url: URL) -> String? {
+        let k = PlayerBridgeSync.canonicalKey(for: url)
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = UserDefaults.standard.dictionary(forKey: key) as? [String: [String: Any]] ?? [:]
+        guard let entry = dict[k], let reason = entry["reason"] as? String else { return nil }
+        if url.isFileURL {
+            guard let fp = fileFingerprint(for: url) else {
+                dict.removeValue(forKey: k)
+                UserDefaults.standard.set(dict, forKey: key)
+                return nil
+            }
+            let savedSize = (entry["size"] as? NSNumber)?.int64Value ?? -1
+            let savedMtime = (entry["mtime"] as? NSNumber)?.doubleValue ?? 0
+            if savedSize != fp.size || abs(savedMtime - fp.mtime) > 1.0 {
+                dict.removeValue(forKey: k)
+                UserDefaults.standard.set(dict, forKey: key)
+                return nil
+            }
+        }
+        return reason
+    }
+
+    static func markUnplayable(_ url: URL, reason: String) {
+        let k = PlayerBridgeSync.canonicalKey(for: url)
+        var entry: [String: Any] = [
+            "reason": reason,
+            "markedAt": Date().timeIntervalSince1970,
+        ]
+        if let fp = fileFingerprint(for: url) {
+            entry["size"] = fp.size
+            entry["mtime"] = fp.mtime
+        }
+        lock.lock()
+        var dict = UserDefaults.standard.dictionary(forKey: key) as? [String: [String: Any]] ?? [:]
+        dict[k] = entry
+        UserDefaults.standard.set(dict, forKey: key)
+        lock.unlock()
+    }
+
+    static func clear(for url: URL) {
+        let k = PlayerBridgeSync.canonicalKey(for: url)
+        lock.lock()
+        var dict = UserDefaults.standard.dictionary(forKey: key) as? [String: [String: Any]] ?? [:]
+        if dict.removeValue(forKey: k) != nil {
+            UserDefaults.standard.set(dict, forKey: key)
+        }
+        lock.unlock()
+    }
+}
+
+// MARK: - Sweet-Spot Contrast Adaptive Sharpening
+
+enum SharpnessMode: Int, CaseIterable {
+    case off = 0
+    case low = 1
+    case medium = 2
+    case high = 3
+
+    var strength: Float {
+        switch self {
+        case .off: return 0.0
+        case .low: return 0.45
+        case .medium: return 0.78
+        case .high: return 1.0
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .off: return "OFF"
+        case .low: return "Low"
+        case .medium: return "Med"
+        case .high: return "High"
+        }
+    }
+
+    var next: SharpnessMode {
+        let all = Self.allCases
+        return all[(rawValue + 1) % all.count]
+    }
+}
+
+enum SharpnessStore {
+    private static let key = "sweetSpotSharpness"
+
+    static var current: SharpnessMode {
+        get {
+            guard let raw = UserDefaults.standard.object(forKey: key) as? NSNumber else {
+                return .medium
+            }
+            return SharpnessMode(rawValue: raw.intValue) ?? .medium
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+        }
+    }
+
+    @discardableResult
+    static func cycle() -> SharpnessMode {
+        let next = current.next
+        current = next
+        return next
+    }
+}
+
 // MARK: - Manual format memory
 
 // The format the user picked by hand for a file (projection, stereo layout,

@@ -112,19 +112,101 @@ enum LogStream {
     }
 }
 
+private final class RemoteButton: NSButton {
+    private var baseColor: NSColor
+    private var borderColor: NSColor
+    private var textFont: NSFont
+
+    init(title: String, target: AnyObject?, action: Selector, tag: Int = 0,
+         fontSize: CGFloat = 19, bg: NSColor, border: NSColor, minHeight: CGFloat = 64) {
+        self.baseColor = bg
+        self.borderColor = border
+        self.textFont = .systemFont(ofSize: fontSize, weight: .bold)
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        self.tag = tag
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 14
+        layer?.borderWidth = 1.6
+        setButtonType(.momentaryChange)
+        heightAnchor.constraint(greaterThanOrEqualToConstant: minHeight).isActive = true
+        setTitleText(title)
+        applyColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var title: String {
+        didSet { setTitleText(title) }
+    }
+
+    override var isHighlighted: Bool {
+        didSet { applyColors() }
+    }
+
+    func setColors(bg: NSColor, border: NSColor) {
+        baseColor = bg
+        borderColor = border
+        applyColors()
+    }
+
+    private func setTitleText(_ s: String) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byTruncatingTail
+        attributedTitle = NSAttributedString(string: s, attributes: [
+            .font: textFont,
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: style,
+        ])
+    }
+
+    private func applyColors() {
+        let bg = isHighlighted ? baseColor.blended(withFraction: 0.25, of: .white) ?? baseColor : baseColor
+        layer?.backgroundColor = bg.cgColor
+        layer?.borderColor = borderColor.cgColor
+    }
+}
+
 final class RemoteControlWindow {
     let window: NSWindow
     private var controlValues: [String: NSTextField] = [:]
-    private var fnModeButton: NSButton?
-    private var remotePlayButton: NSButton?
-    private var remotePassthroughButton: NSButton?
-    private var remoteFavButton: NSButton?
-    private var remoteStarButtons: [NSButton] = []
+    private var fnModeButton: RemoteButton?
+    private var focusModeButton: RemoteButton?
+    private var remotePlayButton: RemoteButton?
+    private var remotePassthroughButton: RemoteButton?
+    private var remoteFavButton: RemoteButton?
+    private var remoteFixHev1Button: RemoteButton?
+    private var remoteStarButtons: [RemoteButton] = []
     private var logTextView: NSTextView?
     private var logScrollView: NSScrollView?
     private var copyLogButton: NSButton?
+    private var toggleLogButton: NSButton?
+    private var logHeightConstraint: NSLayoutConstraint?
+    private var logCollapsed = true
     private var lastRenderedLog = ""
+    private var alertCardView: NSView?
+    private var alertTitleLabel: NSTextField?
+    private var alertDetailLabel: NSTextField?
+    private var alertDismissWork: DispatchWorkItem?
     private var closeObserver: NSObjectProtocol?
+
+    private static let defaultBtnBg = NSColor(calibratedRed: 0.15, green: 0.19, blue: 0.29, alpha: 1.0)
+    private static let defaultBtnBorder = NSColor(calibratedRed: 0.36, green: 0.46, blue: 0.66, alpha: 0.60)
+    private static let playBtnBg = NSColor(calibratedRed: 0.18, green: 0.38, blue: 0.88, alpha: 1.0)
+    private static let playBtnBorder = NSColor(calibratedRed: 0.45, green: 0.66, blue: 1.0, alpha: 0.85)
+    private static let stopBtnBg = NSColor(calibratedRed: 0.62, green: 0.16, blue: 0.22, alpha: 1.0)
+    private static let stopBtnBorder = NSColor(calibratedRed: 0.94, green: 0.40, blue: 0.46, alpha: 0.80)
+    private static let ptOffBg = NSColor(calibratedRed: 0.12, green: 0.42, blue: 0.50, alpha: 1.0)
+    private static let ptOffBorder = NSColor(calibratedRed: 0.32, green: 0.78, blue: 0.88, alpha: 0.80)
+    private static let ptOnBg = NSColor(calibratedRed: 0.78, green: 0.45, blue: 0.08, alpha: 1.0)
+    private static let ptOnBorder = NSColor(calibratedRed: 1.0, green: 0.74, blue: 0.32, alpha: 0.90)
+    private static let starOnBg = NSColor(calibratedRed: 0.68, green: 0.50, blue: 0.10, alpha: 1.0)
+    private static let starOnBorder = NSColor(calibratedRed: 0.98, green: 0.80, blue: 0.22, alpha: 0.90)
+    private static let favOnBg = NSColor(calibratedRed: 0.66, green: 0.16, blue: 0.28, alpha: 1.0)
+    private static let favOnBorder = NSColor(calibratedRed: 0.98, green: 0.44, blue: 0.58, alpha: 0.90)
 
     var onPrev: (() -> Void)?
     var onNext: (() -> Void)?
@@ -135,23 +217,21 @@ final class RemoteControlWindow {
     var onRate: ((Int) -> Void)?
     var onToggleFavorite: (() -> Void)?
     var onCamZoom: (() -> Void)?
+    var onCycleSharpness: (() -> Void)?
     var onToggleFnMode: (() -> Void)?
+    var onFixHev1: (() -> Void)?
 
     init?(screen: NSScreen) {
         let vis = screen.visibleFrame
-        let size = NSSize(width: min(880, max(680, vis.width - 40)),
-                          height: min(860, max(620, vis.height - 40)))
-        let frame = NSRect(
-            x: vis.minX + max(0, (vis.width - size.width) / 2),
-            y: vis.minY + max(0, (vis.height - size.height) / 2),
-            width: size.width, height: size.height)
-
         let win = NSWindow(
-            contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: vis, styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false, screen: screen)
         win.title = "GAV PSVR2 Player — Remote"
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(calibratedRed: 0.055, green: 0.075, blue: 0.125, alpha: 1.0)
+        win.collectionBehavior = [.fullScreenPrimary]
+        win.minSize = NSSize(width: 820, height: 640)
+        win.setFrame(vis, display: true)
         win.isReleasedWhenClosed = false
         guard let content = win.contentView else { return nil }
         content.wantsLayer = true
@@ -172,6 +252,8 @@ final class RemoteControlWindow {
 
     func cleanup() {
         LogStream.onUpdate = nil
+        alertDismissWork?.cancel()
+        alertDismissWork = nil
         if let closeObserver {
             NotificationCenter.default.removeObserver(closeObserver)
             self.closeObserver = nil
@@ -201,109 +283,181 @@ final class RemoteControlWindow {
         }
 
         func makeActionButton(_ title: String, action: Selector, tag: Int = 0,
-                              tint: NSColor? = nil) -> NSButton {
-            let btn = NSButton(title: title, target: self, action: action)
-            btn.bezelStyle = .rounded
-            btn.controlSize = .large
-            btn.font = .systemFont(ofSize: 15, weight: .semibold)
-            btn.tag = tag
-            if let tint {
-                btn.bezelColor = tint
+                              fontSize: CGFloat = 19, minHeight: CGFloat = 64,
+                              maxHeight: CGFloat? = nil,
+                              verticalHugging: NSLayoutConstraint.Priority = .init(100),
+                              bg: NSColor = Self.defaultBtnBg,
+                              border: NSColor = Self.defaultBtnBorder) -> RemoteButton {
+            let btn = RemoteButton(title: title, target: self, action: action, tag: tag,
+                                   fontSize: fontSize, bg: bg, border: border, minHeight: minHeight)
+            btn.setContentHuggingPriority(verticalHugging, for: .vertical)
+            btn.setContentCompressionResistancePriority(.required, for: .vertical)
+            if let maxH = maxHeight {
+                btn.heightAnchor.constraint(lessThanOrEqualToConstant: maxH).isActive = true
             }
-            btn.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
             return btn
+        }
+
+        func makeButtonRow(_ buttons: [NSView], distribution: NSStackView.Distribution = .fillEqually,
+                           spacing: CGFloat = 12,
+                           verticalHugging: NSLayoutConstraint.Priority = .init(100)) -> NSStackView {
+            let row = NSStackView(views: buttons)
+            row.orientation = .horizontal
+            row.spacing = spacing
+            row.distribution = distribution
+            row.setContentHuggingPriority(verticalHugging, for: .vertical)
+            NSLayoutConstraint.activate(buttons.map { $0.heightAnchor.constraint(equalTo: row.heightAnchor) })
+            return row
         }
 
         // 1. Hero "Now Playing" Card
         let heroCard = makeCard(
             bg: NSColor(calibratedRed: 0.09, green: 0.125, blue: 0.22, alpha: 1.0),
             border: NSColor(calibratedRed: 0.36, green: 0.56, blue: 0.96, alpha: 0.55))
-        let heroTitle = makeLabel("No file open", size: 22, color: .white, weight: .bold)
+        let heroTitle = makeLabel("No file open", size: 28, color: .white, weight: .bold)
         heroTitle.lineBreakMode = .byTruncatingMiddle
         heroTitle.maximumNumberOfLines = 1
         controlValues["heroTitle"] = heroTitle
 
-        let heroPos = makeLabel("—", size: 19,
+        let heroPos = makeLabel("—", size: 23,
                                 color: NSColor(calibratedRed: 0.48, green: 0.84, blue: 1.0, alpha: 1.0),
                                 weight: .bold, mono: true)
         controlValues["heroPos"] = heroPos
 
-        let heroRating = makeLabel("", size: 18,
+        let heroRating = makeLabel("", size: 22,
                                    color: NSColor(calibratedRed: 0.99, green: 0.82, blue: 0.20, alpha: 1.0),
                                    weight: .bold)
         heroRating.alignment = .right
         controlValues["heroRating"] = heroRating
 
-        let heroSubRow = NSStackView(views: [heroPos, heroRating])
+        let fixHev1Btn = makeActionButton("🔧 Fix hev1 → hvc1", action: #selector(remoteFixHev1),
+                                          fontSize: 17, minHeight: 46,
+                                          bg: Self.ptOnBg, border: Self.ptOnBorder)
+        fixHev1Btn.isHidden = true
+        remoteFixHev1Button = fixHev1Btn
+
+        let heroSubRow = NSStackView(views: [heroPos, fixHev1Btn, heroRating])
         heroSubRow.orientation = .horizontal
         heroSubRow.distribution = .fill
-        heroSubRow.spacing = 12
+        heroSubRow.spacing = 14
         heroPos.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        fixHev1Btn.setContentHuggingPriority(.required, for: .horizontal)
         heroRating.setContentHuggingPriority(.required, for: .horizontal)
 
         let heroStack = NSStackView(views: [heroTitle, heroSubRow])
         heroStack.orientation = .vertical
         heroStack.alignment = .leading
-        heroStack.spacing = 6
+        heroStack.spacing = 8
         heroStack.translatesAutoresizingMaskIntoConstraints = false
         heroCard.addSubview(heroStack)
         NSLayoutConstraint.activate([
             heroStack.topAnchor.constraint(equalTo: heroCard.topAnchor, constant: 14),
             heroStack.bottomAnchor.constraint(equalTo: heroCard.bottomAnchor, constant: -14),
-            heroStack.leadingAnchor.constraint(equalTo: heroCard.leadingAnchor, constant: 18),
-            heroStack.trailingAnchor.constraint(equalTo: heroCard.trailingAnchor, constant: -18),
+            heroStack.leadingAnchor.constraint(equalTo: heroCard.leadingAnchor, constant: 20),
+            heroStack.trailingAnchor.constraint(equalTo: heroCard.trailingAnchor, constant: -20),
             heroSubRow.widthAnchor.constraint(equalTo: heroStack.widthAnchor),
         ])
 
-        // 2. Action Toolbar
+        // 2. Command Deck: two balanced cards (Playback | VR & Audio) + Rating strip
+        func makeDeckCard(title: String, rows: [NSView]) -> NSView {
+            let card = makeCard()
+            let header = makeLabel(title, size: 13.5,
+                                   color: NSColor(calibratedRed: 0.58, green: 0.76, blue: 1.0, alpha: 1.0),
+                                   weight: .bold)
+            header.setContentHuggingPriority(.required, for: .vertical)
+
+            let stack = NSStackView(views: [header] + rows)
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 10
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(stack)
+
+            var constraints = [
+                stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+                stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+                stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+                stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            ]
+            for r in rows {
+                constraints.append(r.widthAnchor.constraint(equalTo: stack.widthAnchor))
+            }
+            NSLayoutConstraint.activate(constraints)
+            return card
+        }
+
+        let seekBackBtn = makeActionButton("−15s", action: #selector(remoteSeekBack),
+                                           fontSize: 21, minHeight: 80, maxHeight: 136)
         let playBtn = makeActionButton("⏯ Play/Pause", action: #selector(remotePlayPause),
-                                       tint: NSColor(calibratedRed: 0.24, green: 0.42, blue: 0.92, alpha: 1.0))
+                                       fontSize: 23, minHeight: 80, maxHeight: 136,
+                                       bg: Self.playBtnBg, border: Self.playBtnBorder)
         remotePlayButton = playBtn
-        let stopBtn = makeActionButton("⏹ Stop", action: #selector(remoteStop),
-                                       tint: NSColor(calibratedRed: 0.65, green: 0.18, blue: 0.24, alpha: 1.0))
-        let barRow1 = NSStackView(views: [
-            makeActionButton("⏮ Prev", action: #selector(remotePrev)),
-            makeActionButton("−15s", action: #selector(remoteSeekBack)),
-            playBtn,
-            makeActionButton("+15s", action: #selector(remoteSeekFwd)),
-            makeActionButton("⏭ Next", action: #selector(remoteNext)),
-            stopBtn,
+        let seekFwdBtn = makeActionButton("+15s", action: #selector(remoteSeekFwd),
+                                          fontSize: 21, minHeight: 80, maxHeight: 136)
+        let pbRow1 = makeButtonRow([seekBackBtn, playBtn, seekFwdBtn], distribution: .fill)
+        NSLayoutConstraint.activate([
+            playBtn.widthAnchor.constraint(equalTo: seekBackBtn.widthAnchor, multiplier: 1.5),
+            seekFwdBtn.widthAnchor.constraint(equalTo: seekBackBtn.widthAnchor),
         ])
-        barRow1.orientation = .horizontal
-        barRow1.spacing = 8
-        barRow1.distribution = .fillEqually
+
+        let prevBtn = makeActionButton("⏮ Prev", action: #selector(remotePrev),
+                                       fontSize: 19, minHeight: 68, maxHeight: 118)
+        let nextBtn = makeActionButton("⏭ Next", action: #selector(remoteNext),
+                                       fontSize: 19, minHeight: 68, maxHeight: 118)
+        let stopBtn = makeActionButton("⏹ Stop", action: #selector(remoteStop),
+                                       fontSize: 19, minHeight: 68, maxHeight: 118,
+                                       bg: Self.stopBtnBg, border: Self.stopBtnBorder)
+        let pbRow2 = makeButtonRow([prevBtn, nextBtn, stopBtn])
 
         let ptBtn = makeActionButton("👁 Passthrough", action: #selector(remoteTogglePassthrough),
-                                     tint: NSColor(calibratedRed: 0.14, green: 0.48, blue: 0.56, alpha: 1.0))
+                                     fontSize: 20, minHeight: 80, maxHeight: 136,
+                                     bg: Self.ptOffBg, border: Self.ptOffBorder)
         remotePassthroughButton = ptBtn
-        let fnBtn = makeActionButton(FnButtonModeStore.current.shortLabel, action: #selector(remoteToggleFnMode))
+        let recenterBtn = makeActionButton("🎯 Recenter", action: #selector(remoteRecenter),
+                                           fontSize: 20, minHeight: 80, maxHeight: 136)
+        let vrRow1 = makeButtonRow([ptBtn, recenterBtn])
+
+        let camZoomBtn = makeActionButton("🔍 Zoom", action: #selector(remoteCamZoom),
+                                          fontSize: 16.5, minHeight: 68, maxHeight: 118)
+        let audioBtn = makeActionButton("🎧 Audio", action: #selector(remoteToggleAudio),
+                                        fontSize: 16.5, minHeight: 68, maxHeight: 118)
+        let focusBtn = makeActionButton("✨ Focus: \(SharpnessStore.current.label)",
+                                          action: #selector(remoteCycleSharpness),
+                                          fontSize: 16.5, minHeight: 68, maxHeight: 118)
+        focusModeButton = focusBtn
+        let fnBtn = makeActionButton(FnButtonModeStore.current.shortLabel, action: #selector(remoteToggleFnMode),
+                                     fontSize: 16, minHeight: 68, maxHeight: 118)
         fnModeButton = fnBtn
-        let barRow2 = NSStackView(views: [
-            makeActionButton("🎯 Recenter", action: #selector(remoteRecenter)),
-            ptBtn,
-            makeActionButton("🔍 Cam Zoom", action: #selector(remoteCamZoom)),
-            makeActionButton("🎧 Audio", action: #selector(remoteToggleAudio)),
-            fnBtn,
+        let vrRow2 = makeButtonRow([camZoomBtn, audioBtn, focusBtn, fnBtn])
+
+        let playbackCard = makeDeckCard(title: "PLAYBACK", rows: [pbRow1, pbRow2])
+        let vrCard = makeDeckCard(title: "VR & AUDIO", rows: [vrRow1, vrRow2])
+
+        let ctaDeck = NSStackView(views: [playbackCard, vrCard])
+        ctaDeck.orientation = .horizontal
+        ctaDeck.spacing = 12
+        ctaDeck.distribution = .fill
+        ctaDeck.alignment = .top
+        ctaDeck.setContentHuggingPriority(.init(100), for: .vertical)
+        NSLayoutConstraint.activate([
+            playbackCard.widthAnchor.constraint(equalTo: vrCard.widthAnchor, multiplier: 1.18),
+            playbackCard.heightAnchor.constraint(equalTo: vrCard.heightAnchor),
+            pbRow1.heightAnchor.constraint(equalTo: vrRow1.heightAnchor),
+            pbRow2.heightAnchor.constraint(equalTo: vrRow2.heightAnchor),
+            pbRow1.heightAnchor.constraint(equalTo: pbRow2.heightAnchor, multiplier: 1.16),
         ])
-        barRow2.orientation = .horizontal
-        barRow2.spacing = 8
-        barRow2.distribution = .fillEqually
 
         for s in 1...5 {
-            let starBtn = makeActionButton("☆ \(s)", action: #selector(remoteRate(_:)), tag: s)
+            let starBtn = makeActionButton("☆ \(s)", action: #selector(remoteRate(_:)), tag: s,
+                                           fontSize: 19, minHeight: 54, maxHeight: 72,
+                                           verticalHugging: .init(140))
             remoteStarButtons.append(starBtn)
         }
-        let favBtn = makeActionButton("🤍 Fav", action: #selector(remoteToggleFavorite))
+        let favBtn = makeActionButton("🤍 Fav", action: #selector(remoteToggleFavorite),
+                                      fontSize: 19, minHeight: 54, maxHeight: 72,
+                                      verticalHugging: .init(140))
         remoteFavButton = favBtn
-        let barRow3 = NSStackView(views: remoteStarButtons + [favBtn])
-        barRow3.orientation = .horizontal
-        barRow3.spacing = 8
-        barRow3.distribution = .fillEqually
-
-        let toolbar = NSStackView(views: [barRow1, barRow2, barRow3])
-        toolbar.orientation = .vertical
-        toolbar.spacing = 8
-        toolbar.alignment = .leading
+        let rateRow = makeButtonRow(remoteStarButtons + [favBtn], verticalHugging: .init(140))
 
         // 3. Status Cards
         func buildInfoCard(title: String, rows: [(name: String, id: String, key: String)]) -> NSView {
@@ -314,35 +468,38 @@ final class RemoteControlWindow {
             stack.spacing = 8
             stack.translatesAutoresizingMaskIntoConstraints = false
 
-            let header = makeLabel(title, size: 15,
+            let header = makeLabel(title, size: 16,
                                    color: NSColor(calibratedRed: 0.58, green: 0.76, blue: 1.0, alpha: 1.0),
                                    weight: .bold)
             stack.addArrangedSubview(header)
 
             let grid = NSGridView()
-            grid.rowSpacing = 7
-            grid.columnSpacing = 10
+            grid.rowSpacing = 8
+            grid.columnSpacing = 12
             for r in rows {
-                let lbl = makeLabel(r.name, size: 14.5,
-                                    color: NSColor(calibratedWhite: 0.72, alpha: 1.0), weight: .medium)
-                let val = makeLabel("—", size: 15, color: .white, weight: .semibold, mono: true)
+                let lbl = makeLabel(r.name, size: 16,
+                                    color: NSColor(calibratedWhite: 0.76, alpha: 1.0), weight: .medium)
+                let val = makeLabel("—", size: 16.5, color: .white, weight: .bold, mono: true)
                 val.lineBreakMode = .byTruncatingMiddle
-                let keyLbl = makeLabel(r.key, size: 13,
-                                       color: NSColor(calibratedRed: 0.52, green: 0.60, blue: 0.72, alpha: 1.0),
+                let keyLbl = makeLabel(r.key, size: 14,
+                                       color: NSColor(calibratedRed: 0.56, green: 0.65, blue: 0.78, alpha: 1.0),
                                        weight: .medium, mono: true)
                 keyLbl.alignment = .right
                 grid.addRow(with: [lbl, val, keyLbl])
                 controlValues[r.id] = val
             }
-            grid.column(at: 0).width = 115
+            grid.column(at: 0).width = 135
             grid.column(at: 2).xPlacement = .trailing
+            grid.setContentHuggingPriority(.required, for: .vertical)
+            stack.setContentHuggingPriority(.required, for: .vertical)
+            card.setContentHuggingPriority(.required, for: .vertical)
             stack.addArrangedSubview(grid)
             card.addSubview(stack)
             NSLayoutConstraint.activate([
-                stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-                stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
-                stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-                stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+                stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+                stack.bottomAnchor.constraint(lessThanOrEqualTo: card.bottomAnchor, constant: -14),
+                stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+                stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
                 grid.widthAnchor.constraint(equalTo: stack.widthAnchor),
             ])
             return card
@@ -362,7 +519,7 @@ final class RemoteControlWindow {
             ("Cam Mode", "ptmode", "[M]"),
             ("Cam Zoom/Lum", "ptcam", "[Z · 9/0]"),
             ("Fn Button", "fnmode", ""),
-            ("OLED Bright", "bright", "[9 / 0]"),
+            ("Focus / OLED", "bright", "[O · 9/0]"),
             ("Tracking", "track", "[R]"),
         ])
 
@@ -373,8 +530,8 @@ final class RemoteControlWindow {
         cardsRow.alignment = .top
 
         let footer = makeLabel(
-            "Fn: 1×/2× per mode · Hold Full Recenter  |  Hold CTRL (Mac): Peek Cam  |  Space Pause · ←/→ ±15s · 1–5 Rate · Q Quit",
-            size: 13.5,
+            "Fn: 1×/2× · Hold Full Recenter  |  Hold CTRL: Peek Cam  |  Space Pause · ←/→ ±15s · Shift+←/→ or PgUp/PgDn Prev/Next · 1–5 Rate · Q Quit",
+            size: 13.0,
             color: NSColor(calibratedWhite: 0.65, alpha: 1.0),
             weight: .medium)
         footer.lineBreakMode = .byWordWrapping
@@ -398,7 +555,13 @@ final class RemoteControlWindow {
         clearBtn.controlSize = .small
         clearBtn.font = .systemFont(ofSize: 12.5, weight: .medium)
 
-        let logHeader = NSStackView(views: [logHeaderTitle, NSView(), copyBtn, clearBtn])
+        let toggleLogBtn = NSButton(title: "▶ Show Log", target: self, action: #selector(remoteToggleLog))
+        toggleLogBtn.bezelStyle = .rounded
+        toggleLogBtn.controlSize = .small
+        toggleLogBtn.font = .systemFont(ofSize: 12.5, weight: .medium)
+        toggleLogButton = toggleLogBtn
+
+        let logHeader = NSStackView(views: [logHeaderTitle, NSView(), copyBtn, clearBtn, toggleLogBtn])
         logHeader.orientation = .horizontal
         logHeader.spacing = 8
         logHeader.alignment = .centerY
@@ -412,6 +575,7 @@ final class RemoteControlWindow {
         scroll.backgroundColor = NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.07, alpha: 1.0)
         scroll.wantsLayer = true
         scroll.layer?.cornerRadius = 8
+        scroll.isHidden = logCollapsed
 
         let tv = NSTextView()
         tv.isEditable = false
@@ -436,6 +600,10 @@ final class RemoteControlWindow {
         logStack.spacing = 8
         logStack.translatesAutoresizingMaskIntoConstraints = false
         logCard.addSubview(logStack)
+        let logHeight = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 200)
+        logHeight.priority = .init(900)
+        logHeightConstraint = logHeight
+        scroll.setContentHuggingPriority(.init(220), for: .vertical)
         NSLayoutConstraint.activate([
             logStack.topAnchor.constraint(equalTo: logCard.topAnchor, constant: 10),
             logStack.bottomAnchor.constraint(equalTo: logCard.bottomAnchor, constant: -10),
@@ -443,10 +611,59 @@ final class RemoteControlWindow {
             logStack.trailingAnchor.constraint(equalTo: logCard.trailingAnchor, constant: -12),
             logHeader.widthAnchor.constraint(equalTo: logStack.widthAnchor),
             scroll.widthAnchor.constraint(equalTo: logStack.widthAnchor),
-            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 140),
         ])
+        logHeight.isActive = !logCollapsed
 
-        let rootStack = NSStackView(views: [heroCard, toolbar, cardsRow, footer, logCard])
+        let alertCard = makeCard(
+            bg: NSColor(calibratedRed: 0.36, green: 0.09, blue: 0.11, alpha: 1.0),
+            border: NSColor(calibratedRed: 0.96, green: 0.38, blue: 0.38, alpha: 0.85))
+        let alertTitle = makeLabel("⚠️ Video non riproducibile", size: 17,
+                                   color: NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.86, alpha: 1.0),
+                                   weight: .bold)
+        let alertDetail = makeLabel("", size: 14.5,
+                                    color: NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.78, alpha: 1.0),
+                                    weight: .medium)
+        alertDetail.lineBreakMode = .byTruncatingMiddle
+        alertDetail.maximumNumberOfLines = 2
+        let alertTextStack = NSStackView(views: [alertTitle, alertDetail])
+        alertTextStack.orientation = .vertical
+        alertTextStack.alignment = .leading
+        alertTextStack.spacing = 3
+
+        let dismissBtn = NSButton(title: "✕ Chiudi", target: self, action: #selector(remoteDismissAlert))
+        dismissBtn.bezelStyle = .rounded
+        dismissBtn.controlSize = .regular
+        dismissBtn.font = .systemFont(ofSize: 13, weight: .semibold)
+        dismissBtn.setContentHuggingPriority(.required, for: .horizontal)
+
+        let alertRow = NSStackView(views: [alertTextStack, dismissBtn])
+        alertRow.orientation = .horizontal
+        alertRow.alignment = .centerY
+        alertRow.spacing = 12
+        alertRow.translatesAutoresizingMaskIntoConstraints = false
+        alertTextStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        alertCard.addSubview(alertRow)
+        NSLayoutConstraint.activate([
+            alertRow.topAnchor.constraint(equalTo: alertCard.topAnchor, constant: 10),
+            alertRow.bottomAnchor.constraint(equalTo: alertCard.bottomAnchor, constant: -10),
+            alertRow.leadingAnchor.constraint(equalTo: alertCard.leadingAnchor, constant: 16),
+            alertRow.trailingAnchor.constraint(equalTo: alertCard.trailingAnchor, constant: -16),
+        ])
+        alertCard.setContentHuggingPriority(.required, for: .vertical)
+        alertCard.isHidden = true
+        alertCardView = alertCard
+        alertTitleLabel = alertTitle
+        alertDetailLabel = alertDetail
+
+        heroCard.setContentHuggingPriority(.required, for: .vertical)
+        cardsRow.setContentHuggingPriority(.required, for: .vertical)
+        footer.setContentHuggingPriority(.required, for: .vertical)
+
+        let bottomSpacer = NSView()
+        bottomSpacer.setContentHuggingPriority(.init(180), for: .vertical)
+        bottomSpacer.heightAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
+
+        let rootStack = NSStackView(views: [heroCard, alertCard, ctaDeck, rateRow, cardsRow, bottomSpacer, footer, logCard])
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
         rootStack.spacing = 12
@@ -459,10 +676,9 @@ final class RemoteControlWindow {
             rootStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
             rootStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
             heroCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
-            toolbar.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
-            barRow1.widthAnchor.constraint(equalTo: toolbar.widthAnchor),
-            barRow2.widthAnchor.constraint(equalTo: toolbar.widthAnchor),
-            barRow3.widthAnchor.constraint(equalTo: toolbar.widthAnchor),
+            alertCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            ctaDeck.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            rateRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             cardsRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             footer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             logCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
@@ -483,7 +699,18 @@ final class RemoteControlWindow {
         LogStream.clear()
     }
 
+    @objc private func remoteToggleLog() {
+        logCollapsed.toggle()
+        logHeightConstraint?.isActive = !logCollapsed
+        logScrollView?.isHidden = logCollapsed
+        toggleLogButton?.title = logCollapsed ? "▶ Show Log" : "▼ Hide Log"
+        if !logCollapsed {
+            refreshLogs()
+        }
+    }
+
     func refreshLogs() {
+        guard !logCollapsed else { return }
         guard let tv = logTextView, let scroll = logScrollView else { return }
         let text = LogStream.snapshotText()
         guard text != lastRenderedLog else { return }
@@ -499,6 +726,25 @@ final class RemoteControlWindow {
         }
     }
 
+    @objc private func remoteDismissAlert() {
+        alertDismissWork?.cancel()
+        alertDismissWork = nil
+        alertCardView?.isHidden = true
+    }
+
+    func showAlert(title: String, detail: String, duration: TimeInterval = 12.0) {
+        alertDismissWork?.cancel()
+        alertTitleLabel?.stringValue = title
+        alertDetailLabel?.stringValue = detail
+        alertCardView?.isHidden = false
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.alertCardView?.isHidden = true
+        }
+        alertDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
     @objc private func remotePrev() { onPrev?() }
     @objc private func remoteNext() { onNext?() }
     @objc private func remotePlayPause() { onUIAction?(.playPause) }
@@ -511,7 +757,14 @@ final class RemoteControlWindow {
     @objc private func remoteRate(_ sender: NSButton) { onRate?(sender.tag) }
     @objc private func remoteToggleFavorite() { onToggleFavorite?() }
     @objc private func remoteCamZoom() { onCamZoom?() }
+    @objc private func remoteCycleSharpness() { onCycleSharpness?() }
     @objc private func remoteToggleFnMode() { onToggleFnMode?() }
+    @objc private func remoteFixHev1() { onFixHev1?() }
+
+    func setFixHev1Busy(_ busy: Bool) {
+        remoteFixHev1Button?.isEnabled = !busy
+        remoteFixHev1Button?.title = busy ? "⏳ Fixing…" : "🔧 Fix hev1 → hvc1"
+    }
 
     func refreshFnModeTitle() {
         let short = FnButtonModeStore.current.shortLabel
@@ -536,11 +789,17 @@ final class RemoteControlWindow {
                 pos = FormatHelpers.formatDuration(v.player.currentTime().seconds)
                 dur = FormatHelpers.formatDuration(d)
             }
-            let paused = v.player.rate == 0
-            let stateBadge = r.fullPassthroughActive
-                ? "👁 PASSTHROUGH"
-                : (r.ctrlPeekActive ? "👁 PEEK \(Int((PeekOpacityStore.current * 100).rounded()))%" : (paused ? "❚❚ PAUSE" : "▶ PLAY"))
+            let paused = v.player.rate == 0 || v.player.timeControlStatus == .paused
+            let stateBadge: String
+            if let uc = v.unsupportedCodec {
+                stateBadge = "⚠ CODEC \(uc) (macOS needs hvc1)"
+            } else {
+                stateBadge = r.fullPassthroughActive
+                    ? "👁 PASSTHROUGH"
+                    : (r.ctrlPeekActive ? "👁 PEEK \(Int((PeekOpacityStore.current * 100).rounded()))%" : (paused ? "❚❚ PAUSE" : "▶ PLAY"))
+            }
             set("heroPos", "\(stateBadge)   \(pos) / \(dur)")
+            remoteFixHev1Button?.isHidden = (v.unsupportedCodec != "hev1" || !v.url.isFileURL)
             remotePlayButton?.title = paused ? "▶ Play" : "❚❚ Pause"
 
             let stars = LibraryFeedbackStore.rating(for: v.url)
@@ -553,32 +812,39 @@ final class RemoteControlWindow {
             for btn in remoteStarButtons {
                 let s = btn.tag
                 btn.title = s <= stars ? "★ \(s)" : "☆ \(s)"
-                btn.bezelColor = s <= stars
-                    ? NSColor(calibratedRed: 0.72, green: 0.56, blue: 0.12, alpha: 1.0)
-                    : nil
+                if s <= stars {
+                    btn.setColors(bg: Self.starOnBg, border: Self.starOnBorder)
+                } else {
+                    btn.setColors(bg: Self.defaultBtnBg, border: Self.defaultBtnBorder)
+                }
             }
             remoteFavButton?.title = isFav ? "❤️ Fav" : "🤍 Fav"
-            remoteFavButton?.bezelColor = isFav
-                ? NSColor(calibratedRed: 0.68, green: 0.18, blue: 0.30, alpha: 1.0)
-                : nil
+            if isFav {
+                remoteFavButton?.setColors(bg: Self.favOnBg, border: Self.favOnBorder)
+            } else {
+                remoteFavButton?.setColors(bg: Self.defaultBtnBg, border: Self.defaultBtnBorder)
+            }
 
-            let volTxt = v.deviceVolume().map { "\(Int($0 * 100))%" } ?? "\(Int(v.player.volume * 100))%"
+            let volTxt = v.player.isMuted
+                ? "🔇 Muted"
+                : (v.deviceVolume().map { "\(Int($0 * 100))%" } ?? "\(Int(v.player.volume * 100))%")
             set("volspeed", "\(volTxt) · \(String(format: "%g×", r.playbackRate))")
         } else {
             set("heroTitle", "File Picker open in headset")
             set("heroPos", (r.passthrough?.active == true) ? "👁 PASSTHROUGH" : "Waiting for video")
             set("heroRating", "")
+            remoteFixHev1Button?.isHidden = true
             remotePlayButton?.title = "⏯ Play/Pause"
             for btn in remoteStarButtons {
                 btn.title = "☆ \(btn.tag)"
-                btn.bezelColor = nil
+                btn.setColors(bg: Self.defaultBtnBg, border: Self.defaultBtnBorder)
             }
             remoteFavButton?.title = "🤍 Fav"
-            remoteFavButton?.bezelColor = nil
+            remoteFavButton?.setColors(bg: Self.defaultBtnBg, border: Self.defaultBtnBorder)
             set("volspeed", String(format: "— · %g×", r.playbackRate))
         }
 
-        set("audio", AudioTargetStore.current.label)
+        set("audio", r.video?.audioRouteLabel ?? AudioTargetStore.current.label)
 
         let cfg = r.config
         let flipTag = cfg.flipV < 0 ? " · Flip" : ""
@@ -604,13 +870,21 @@ final class RemoteControlWindow {
             set("ptmode", pt.source.label)
             set("ptcam", String(format: "%.2g× · %d%% · %d°", pt.zoom, Int((pt.brightness * 100).rounded()), Int(pt.fovDeg)))
             remotePassthroughButton?.title = r.fullPassthroughActive ? "🥽 Exit Cam" : "👁 Passthrough"
-            remotePassthroughButton?.bezelColor = r.fullPassthroughActive
-                ? NSColor(calibratedRed: 0.80, green: 0.48, blue: 0.10, alpha: 1.0)
-                : NSColor(calibratedRed: 0.14, green: 0.48, blue: 0.56, alpha: 1.0)
+            if r.fullPassthroughActive {
+                remotePassthroughButton?.setColors(bg: Self.ptOnBg, border: Self.ptOnBorder)
+            } else {
+                remotePassthroughButton?.setColors(bg: Self.ptOffBg, border: Self.ptOffBorder)
+            }
         }
 
         refreshFnModeTitle()
-        set("bright", "\(Int((HeadsetBrightness.value * 100).rounded()))%")
+        focusModeButton?.title = "✨ Focus: \(r.sharpnessMode.label)"
+        if r.sharpnessMode == .off {
+            focusModeButton?.setColors(bg: Self.defaultBtnBg, border: Self.defaultBtnBorder)
+        } else {
+            focusModeButton?.setColors(bg: Self.ptOffBg, border: Self.ptOffBorder)
+        }
+        set("bright", "\(r.sharpnessMode.label) · \(Int((HeadsetBrightness.value * 100).rounded()))%")
         set("track", "\(r.tracker.connected ? "SLAM OK" : "NO USB") · \(Int(r.panelHz)) Hz")
     }
 }

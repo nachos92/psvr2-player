@@ -130,19 +130,57 @@ static float3 yuv_to_rgb(float y, float2 cbcr, bool fullRange, bool bt2020) {
     return saturate(rgb);
 }
 
+static float to_luma01(float y, bool fullRange) {
+    return fullRange ? y : saturate((y - 16.0 / 255.0) * (255.0 / 219.0));
+}
+
+static float sample_luma01(texture2d<float> texY,
+                           float2 uv,
+                           bool isBGRA,
+                           bool fullRange,
+                           sampler smp) {
+    if (isBGRA) {
+        return dot(texY.sample(smp, uv).rgb, float3(0.299, 0.587, 0.114));
+    }
+    return to_luma01(texY.sample(smp, uv).r, fullRange);
+}
+
 static float3 sample_video_source(texture2d<float> texY,
                                   texture2d<float> texCbCr,
                                   float2 uv,
                                   bool isBGRA,
                                   bool fullRange,
                                   bool bt2020,
+                                  float sharpAmount,
                                   sampler smp) {
+    float3 rgb;
+    float yc;
     if (isBGRA) {
-        return texY.sample(smp, uv).rgb;
+        rgb = texY.sample(smp, uv).rgb;
+        yc = dot(rgb, float3(0.299, 0.587, 0.114));
+    } else {
+        float yv = texY.sample(smp, uv).r;
+        float2 cc = texCbCr.sample(smp, uv).rg;
+        yc = to_luma01(yv, fullRange);
+        rgb = yuv_to_rgb(yv, cc, fullRange, bt2020);
     }
-    float yv = texY.sample(smp, uv).r;
-    float2 cc = texCbCr.sample(smp, uv).rg;
-    return yuv_to_rgb(yv, cc, fullRange, bt2020);
+
+    // Sweet-spot Contrast Adaptive Sharpening on luminance only
+    if (sharpAmount > 0.005) {
+        float2 texel = 1.0 / float2(max(1u, texY.get_width()), max(1u, texY.get_height()));
+        float yn = sample_luma01(texY, uv + float2(0.0, -texel.y), isBGRA, fullRange, smp);
+        float ys = sample_luma01(texY, uv + float2(0.0,  texel.y), isBGRA, fullRange, smp);
+        float ye = sample_luma01(texY, uv + float2( texel.x, 0.0), isBGRA, fullRange, smp);
+        float yw = sample_luma01(texY, uv + float2(-texel.x, 0.0), isBGRA, fullRange, smp);
+        float mn = min(yc, min(min(yn, ys), min(ye, yw)));
+        float mx = max(yc, max(max(yn, ys), max(ye, yw)));
+        float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+        float w = amp * mix(-0.04, -0.19, saturate(sharpAmount));
+        float ycSharp = clamp((yc + w * (yn + ys + ye + yw)) / (1.0 + 4.0 * w), 0.0, 1.0);
+        float deltaY = clamp(ycSharp - yc, -0.22, 0.22);
+        rgb = saturate(rgb + deltaY);
+    }
+    return rgb;
 }
 
 fragment float4 fs_main(VSOut in [[stage_in]],
@@ -203,6 +241,11 @@ fragment float4 fs_main(VSOut in [[stage_in]],
     float3 gyroW = uni.p1.xyz;
     float rowTime = (in.uv.y - 0.5) * uni.p1.w;
 
+    // Green-channel undistorted tangent coordinates shared by sweet-spot focus, passthrough, and UI panel
+    float2 greenTan = undistort_channel(local_x, local_y, scale[1], k3, k4, 1);
+    float focusMask = 1.0 - smoothstep(0.16, 0.68, length(greenTan));
+    float sharpAmount = saturate(uni.p8.z) * focusMask;
+
     bool chromatic = uni.p2.x > 0.5;
     int chFrom = chromatic ? 0 : 1;
     int chTo = chromatic ? 2 : 1;
@@ -233,11 +276,11 @@ fragment float4 fs_main(VSOut in [[stage_in]],
         float3 sampled;
         if (hasVideo) {
             if (mode == 4 && wallSlot == 0 && uni.p7.x > 0.5) {
-                sampled = sample_video_source(wallLY, wallLCbCr, uv, uni.p7.z > 0.5, fullRange, bt2020, smp);
+                sampled = sample_video_source(wallLY, wallLCbCr, uv, uni.p7.z > 0.5, fullRange, bt2020, sharpAmount, smp);
             } else if (mode == 4 && wallSlot == 2 && uni.p7.y > 0.5) {
-                sampled = sample_video_source(wallRY, wallRCbCr, uv, uni.p7.w > 0.5, fullRange, bt2020, smp);
+                sampled = sample_video_source(wallRY, wallRCbCr, uv, uni.p7.w > 0.5, fullRange, bt2020, sharpAmount, smp);
             } else {
-                sampled = sample_video_source(videoY, videoCbCr, uv, uni.p4.w > 0.5, fullRange, bt2020, smp);
+                sampled = sample_video_source(videoY, videoCbCr, uv, uni.p4.w > 0.5, fullRange, bt2020, sharpAmount, smp);
             }
         } else {
             sampled = float3(0.16); // background when no file is open
@@ -249,9 +292,6 @@ fragment float4 fs_main(VSOut in [[stage_in]],
             rgb = sampled;
         }
     }
-
-    // Green-channel undistorted tangent coordinates shared by passthrough and UI panel
-    float2 greenTan = undistort_channel(local_x, local_y, scale[1], k3, k4, 1);
 
     // Passthrough: view from the headset's front cameras.
     if (uni.p5.x > 0.5) {

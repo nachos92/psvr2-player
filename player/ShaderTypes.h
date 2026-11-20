@@ -29,7 +29,7 @@ struct ShaderUniforms {
     float4 p5;         // x: passthrough on, y: camera FOV (rad), z: brightness, w: camera mode
     float4 p6;         // x: camera convergence, y: video stereo depth, z: digital zoom, w: cinema aspect
     float4 p7;         // x: has wall left, y: has wall right, z: wall left BGRA, w: wall right BGRA
-    float4 p8;         // x: passthrough zoom, y: passthrough opacity (0..1)
+    float4 p8;         // x: passthrough zoom, y: passthrough opacity (0..1), z: sweet-spot CAS sharpness (0..1)
 };
 
 #endif

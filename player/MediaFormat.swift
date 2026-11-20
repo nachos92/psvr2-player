@@ -1,5 +1,6 @@
 // Video projection, stereo layout, and automatic filename/metadata detection.
 
+import AVFoundation
 import Foundation
 
 enum Projection: Int32, CaseIterable {
@@ -195,5 +196,275 @@ struct PlaybackConfig: Equatable {
             d.config.stereo = .mono
         }
         return d
+    }
+}
+
+/// Losslessly converts HEVC MP4/MOV tracks tagged `hev1` to `hvc1` so macOS AVFoundation can decode them.
+enum HevcTagFixer {
+    enum Result: Equatable {
+        case alreadySupported
+        case patchedInPlace(URL, detail: String)
+        case remuxed(URL)
+        case failed(String)
+    }
+
+    private static let containers: Set<String> = ["moov", "trak", "mdia", "minf", "stbl"]
+    private static let maxSampleEntryBytes = 16 * 1024 * 1024
+
+    private static func readU32BE(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    private static func readU16BE(_ data: Data, at offset: Int) -> UInt16 {
+        (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    private static func readU64BE(_ data: Data, at offset: Int) -> UInt64 {
+        (UInt64(readU32BE(data, at: offset)) << 32) | UInt64(readU32BE(data, at: offset + 4))
+    }
+
+    private static func fourCC(_ data: Data, at offset: Int) -> String {
+        String(bytes: data[offset..<(offset + 4)], encoding: .ascii) ?? "????"
+    }
+
+    private static func findSampleEntries(fh: FileHandle, start: UInt64, end: UInt64) throws -> [(tagOffset: UInt64, tag: String, entryOffset: UInt64, size: UInt64)] {
+        var entries: [(UInt64, String, UInt64, UInt64)] = []
+        var pos = start
+        while pos + 8 <= end {
+            try fh.seek(toOffset: pos)
+            guard let hdr = try fh.read(upToCount: 8), hdr.count == 8 else { break }
+            var boxSize = UInt64(readU32BE(hdr, at: 0))
+            let typ = fourCC(hdr, at: 4)
+            var body = pos + 8
+            if boxSize == 1 {
+                guard let ext = try fh.read(upToCount: 8), ext.count == 8 else { break }
+                boxSize = readU64BE(ext, at: 0)
+                body = pos + 16
+            } else if boxSize == 0 {
+                boxSize = end - pos
+            }
+            guard boxSize >= (body - pos), pos + boxSize <= end else { break }
+            let boxEnd = pos + boxSize
+
+            if containers.contains(typ) {
+                entries += try findSampleEntries(fh: fh, start: body, end: boxEnd)
+            } else if typ == "stsd", body + 8 <= boxEnd {
+                try fh.seek(toOffset: body + 4) // version + flags
+                guard let cntData = try fh.read(upToCount: 4), cntData.count == 4 else { break }
+                let count = readU32BE(cntData, at: 0)
+                var epos = body + 8
+                for _ in 0..<count {
+                    guard epos + 8 <= boxEnd else { break }
+                    try fh.seek(toOffset: epos)
+                    guard let ehdr = try fh.read(upToCount: 8), ehdr.count == 8 else { break }
+                    let esize = UInt64(readU32BE(ehdr, at: 0))
+                    let etype = fourCC(ehdr, at: 4)
+                    guard esize >= 8, epos + esize <= boxEnd else { break }
+                    entries.append((epos + 4, etype, epos, esize))
+                    epos += esize
+                }
+            }
+            pos = boxEnd
+        }
+        return entries
+    }
+
+    private static func hvccParameterDetail(in entryData: Data) -> (ok: Bool, detail: String) {
+        // SampleEntry (8 box hdr + 8) + VisualSampleEntry fixed fields (70) = 86 bytes
+        var pos = 86
+        var hvcc: Data?
+        while pos + 8 <= entryData.count {
+            var boxSize = Int(readU32BE(entryData, at: pos))
+            let boxType = fourCC(entryData, at: pos + 4)
+            var hdrSize = 8
+            if boxSize == 1 {
+                guard pos + 16 <= entryData.count else { break }
+                let raw64 = readU64BE(entryData, at: pos + 8)
+                guard raw64 <= UInt64(entryData.count - pos) else { break }
+                boxSize = Int(raw64)
+                hdrSize = 16
+            } else if boxSize == 0 {
+                boxSize = entryData.count - pos
+            }
+            guard boxSize >= hdrSize, pos + boxSize <= entryData.count else { break }
+            if boxType == "hvcC" {
+                hvcc = entryData[(pos + hdrSize)..<(pos + boxSize)]
+                break
+            }
+            pos += boxSize
+        }
+
+        guard let box = hvcc else { return (false, "no hvcC box") }
+        guard box.count >= 23 else { return (false, "hvcC truncated") }
+        let base = box.startIndex
+        let numArrays = Int(box[base + 22])
+        var p = base + 23
+        var kinds = Set<UInt8>()
+        for _ in 0..<numArrays {
+            guard p + 3 <= box.endIndex else { return (false, "hvcC corrupted") }
+            let nalType = box[p] & 0x3F
+            let count = Int(readU16BE(box, at: p + 1))
+            p += 3
+            for _ in 0..<count {
+                guard p + 2 <= box.endIndex else { return (false, "hvcC corrupted") }
+                let len = Int(readU16BE(box, at: p))
+                p += 2 + len
+                guard p <= box.endIndex else { return (false, "hvcC corrupted") }
+            }
+            if count > 0 { kinds.insert(nalType) }
+        }
+        if kinds.contains(33) && kinds.contains(34) {
+            let names: [UInt8: String] = [32: "VPS", 33: "SPS", 34: "PPS"]
+            let summary = kinds.sorted().map { names[$0] ?? "\($0)" }.joined(separator: ", ")
+            return (true, summary)
+        }
+        return (false, "no SPS/PPS in hvcC")
+    }
+
+    static func fix(url: URL) -> Result {
+        guard url.isFileURL else { return .failed("Not a local file") }
+        let ext = url.pathExtension.lowercased()
+        guard ["mp4", "mov", "m4v"].contains(ext) else {
+            return .failed("Unsupported container .\(ext)")
+        }
+
+        do {
+            let fh = try FileHandle(forReadingFrom: url)
+            defer { try? fh.close() }
+            let fileSize = try fh.seekToEnd()
+            let entries = try findSampleEntries(fh: fh, start: 0, end: fileSize)
+            let hev1Entries = entries.filter { $0.tag == "hev1" }
+            if hev1Entries.isEmpty {
+                return .alreadySupported
+            }
+
+            var patchTargets: [(offset: UInt64, detail: String)] = []
+            var needsRemuxReason = "no SPS/PPS in hvcC"
+            for e in hev1Entries {
+                guard e.size <= UInt64(maxSampleEntryBytes) else {
+                    needsRemuxReason = "sample entry too large"
+                    continue
+                }
+                try fh.seek(toOffset: e.entryOffset)
+                guard let data = try fh.read(upToCount: Int(e.size)), data.count == Int(e.size) else {
+                    needsRemuxReason = "truncated sample entry"
+                    continue
+                }
+                let check = hvccParameterDetail(in: data)
+                if check.ok {
+                    patchTargets.append((e.tagOffset, check.detail))
+                } else {
+                    needsRemuxReason = check.detail
+                }
+            }
+
+            if patchTargets.count == hev1Entries.count, !patchTargets.isEmpty {
+                try fh.close()
+                let wf = try FileHandle(forUpdating: url)
+                defer { try? wf.close() }
+                let hvc1Bytes = Data("hvc1".utf8)
+                for target in patchTargets {
+                    try wf.seek(toOffset: target.offset)
+                    try wf.write(contentsOf: hvc1Bytes)
+                }
+                try wf.synchronize()
+                return .patchedInPlace(url, detail: patchTargets[0].detail)
+            }
+
+            // Fallback: lossless ffmpeg remux into <stem>_hvc1.<ext>
+            let ffmpegCandidates = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+            guard let ffmpegPath = ffmpegCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                return .failed("Needs remux (\(needsRemuxReason)), install ffmpeg or run tools/fix-hev1")
+            }
+
+            let stem = url.deletingPathExtension().lastPathComponent
+            let outURL = url.deletingLastPathComponent().appendingPathComponent("\(stem)_hvc1.\(url.pathExtension)")
+            if FileManager.default.fileExists(atPath: outURL.path) {
+                return .remuxed(outURL)
+            }
+            let tmpURL = url.deletingLastPathComponent().appendingPathComponent("\(stem)_hvc1.tmp.\(url.pathExtension)")
+            try? FileManager.default.removeItem(at: tmpURL)
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: ffmpegPath)
+            proc.arguments = ["-v", "error", "-y", "-i", url.path, "-map", "0", "-c", "copy", "-tag:v:0", "hvc1", "-movflags", "+faststart", tmpURL.path]
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                try FileManager.default.moveItem(at: tmpURL, to: outURL)
+                return .remuxed(outURL)
+            } else {
+                try? FileManager.default.removeItem(at: tmpURL)
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
+                return .failed("ffmpeg remux failed: \(errStr)")
+            }
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    static func quickInspectUnplayable(url: URL) -> String? {
+        guard url.isFileURL else { return nil }
+        let ext = url.pathExtension.lowercased()
+        guard ["mp4", "mov", "m4v"].contains(ext) else { return nil }
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        guard let fileSize = try? fh.seekToEnd(),
+              let entries = try? findSampleEntries(fh: fh, start: 0, end: fileSize) else {
+            return nil
+        }
+        if entries.contains(where: { $0.tag == "hev1" }) {
+            return "Codec hev1 non supportato su macOS"
+        }
+        return nil
+    }
+}
+
+enum VideoPreflight {
+    private static func decodeFourCC(_ code: OSType) -> String {
+        String(bytes: [
+            UInt8((code >> 24) & 0xff), UInt8((code >> 16) & 0xff),
+            UInt8((code >> 8) & 0xff), UInt8(code & 0xff),
+        ], encoding: .ascii) ?? "?"
+    }
+
+    // Inspects container & track headers before instantiating AVPlayer/VideoToolbox.
+    // Returns nil when playable, or a short reason string if unplayable.
+    static func checkPlayability(url: URL) async -> String? {
+        if url.isFileURL && !FileManager.default.fileExists(atPath: url.path) {
+            return "File non trovato"
+        }
+        if let quickReason = HevcTagFixer.quickInspectUnplayable(url: url) {
+            return quickReason
+        }
+        let asset = AVURLAsset(url: url)
+        do {
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            guard let track = tracks.first else {
+                return "Nessuna traccia video"
+            }
+            let decodable = (try? await track.load(.isDecodable)) ?? false
+            let playable = (try? await track.load(.isPlayable)) ?? false
+            let formats = (try? await track.load(.formatDescriptions)) ?? []
+            let codec = formats.first.map { decodeFourCC(CMFormatDescriptionGetMediaSubType($0)) } ?? "?"
+            if codec == "hev1" {
+                return "Codec hev1 non supportato su macOS"
+            }
+            if !decodable {
+                return "Codec \(codec) non decodificabile su macOS"
+            }
+            if !playable {
+                return "Traccia video \(codec) non riproducibile"
+            }
+            return nil
+        } catch {
+            return "File video non leggibile"
+        }
     }
 }
