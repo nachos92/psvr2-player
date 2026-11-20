@@ -213,6 +213,9 @@ final class UIOverlay {
     }
 
     deinit {
+        if mouseCaptured {
+            releaseMouse(restorePosition: false)
+        }
         for obs in appObservers {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -441,14 +444,15 @@ final class UIOverlay {
 
     // MARK: - Buttons: file picker mode
 
-    // File opened from a command-line argument
+    // File opened from a command-line argument or external launch
     func setCurrentFile(_ url: URL) {
         currentFile = url
-        // Opened from outside (Finder, Dock) while the file list was showing
+        // Opened from outside (Finder, Dock, VM bridge) while the file list was showing
         if mode == .picker {
             mode = .controls
             buildControlButtons()
             metaCache.cancelPending()
+            hide()
             redrawSoon()
         }
     }

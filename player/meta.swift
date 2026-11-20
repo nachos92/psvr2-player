@@ -608,6 +608,8 @@ enum PlayerBridgeSync {
         var launchID: String?
         var targetURL: URL?
         var streamURL: URL?
+        var targetFileURL: URL?
+        var rawFileURL: URL?
         var title: String?
         var audioTarget: AudioTarget?
         var peekOpacity: Float?
@@ -627,6 +629,22 @@ enum PlayerBridgeSync {
         var rating: Int?
         var playlist: [PlaylistEntry] = []
         var autoNext: Bool = false
+
+        var candidateKeys: Set<String> {
+            var keys = Set<String>()
+            for u in [targetURL, streamURL, targetFileURL, rawFileURL].compactMap({ $0 }) {
+                keys.insert(PlayerBridgeSync.canonicalKey(for: u))
+            }
+            return keys
+        }
+
+        func matches(_ url: URL) -> Bool {
+            candidateKeys.contains(PlayerBridgeSync.canonicalKey(for: url))
+        }
+    }
+
+    static func canonicalKey(for url: URL) -> String {
+        url.isFileURL ? url.resolvingSymlinksInPath().standardizedFileURL.path : url.absoluteString
     }
 
     struct RemoteCommand {
@@ -769,13 +787,19 @@ enum PlayerBridgeSync {
         if let peekRaw = (raw["peek_opacity"] as? NSNumber)?.floatValue, peekRaw.isFinite {
             ov.peekOpacity = PeekOpacityStore.clamp(peekRaw)
         }
+        if let targetPath = raw["target_file"] as? String, !targetPath.isEmpty {
+            ov.targetFileURL = URL(fileURLWithPath: targetPath)
+        }
+        if let rawPath = raw["raw_file"] as? String, !rawPath.isEmpty {
+            ov.rawFileURL = URL(fileURLWithPath: rawPath)
+        }
         if let sUrlStr = raw["stream_url"] as? String, let sUrl = validStreamURL(sUrlStr) {
             ov.streamURL = sUrl
             ov.targetURL = sUrl
-        } else if let targetPath = raw["target_file"] as? String, !targetPath.isEmpty {
-            ov.targetURL = URL(fileURLWithPath: targetPath)
-        } else if let rawPath = raw["raw_file"] as? String, !rawPath.isEmpty {
-            ov.targetURL = URL(fileURLWithPath: rawPath)
+        } else if let targetFile = ov.targetFileURL {
+            ov.targetURL = targetFile
+        } else if let rawFile = ov.rawFileURL {
+            ov.targetURL = rawFile
         }
 
         if let fmt = raw["vr_format"] as? [String: Any] {
@@ -851,29 +875,35 @@ enum PlayerBridgeSync {
         }
         defer { try? FileManager.default.removeItem(at: claimedURL) }
 
-        do {
-            let data = try Data(contentsOf: claimedURL)
-            guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                print("[bridge] \(filename) is not a JSON object")
+        // Retry once after a short delay in case a non-atomic writer has not finished flushing.
+        for attempt in 0..<2 {
+            do {
+                let data = try Data(contentsOf: claimedURL)
+                if data.isEmpty && attempt == 0 {
+                    Thread.sleep(forTimeInterval: 0.01)
+                    continue
+                }
+                guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    print("[bridge] \(filename) is not a JSON object")
+                    return nil
+                }
+                return raw
+            } catch {
+                if attempt == 0 {
+                    Thread.sleep(forTimeInterval: 0.01)
+                    continue
+                }
+                print("[bridge] failed to parse \(filename): \(error.localizedDescription)")
                 return nil
             }
-            return raw
-        } catch {
-            print("[bridge] failed to parse \(filename): \(error.localizedDescription)")
-            return nil
         }
+        return nil
     }
 
     static func consumeLaunchOverride(for url: URL) -> LaunchOverride? {
         guard let raw = claimAndReadJSON(named: "vm_launch.json") else { return nil }
         let ov = parseOverride(from: raw)
-        let targetStd = (raw["target_file"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
-        let rawStd = (raw["raw_file"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
-        let streamStr = raw["stream_url"] as? String
-        let matchesFile = url.isFileURL && (url.standardizedFileURL.path == targetStd || url.standardizedFileURL.path == rawStd)
-        let matchesStream = !url.isFileURL && url.absoluteString == streamStr
-
-        if matchesFile || matchesStream {
+        if ov.matches(url) {
             return ov
         }
 

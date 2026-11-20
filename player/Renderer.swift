@@ -307,7 +307,16 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var wornRecenterArmed = false
     private var didWornRecenter = false
     private var reanchorPanel = false
-    var proximityEnabled = true
+    var proximityEnabled = true {
+        didSet {
+            if proximityEnabled {
+                wornState = false
+                lastProxRaw = false
+                proxRawSince = CACurrentMediaTime()
+                overlay?.setWorn(false)
+            }
+        }
+    }
     private var trackingWasOK = false
     private var trackingLostShown = false
 

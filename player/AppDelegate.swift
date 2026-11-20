@@ -51,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var bridgePollTimer: Timer?
     private var usbRestarting = false
     private var lastConsumedLaunchID: String?
+    private var recentBridgeURLKeys: Set<String> = []
+    private var recentBridgeLaunchTime: CFTimeInterval = 0
     private var videoURL: URL?
 
     init(videoURL: URL?) {
@@ -64,7 +66,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             videoURL = url
             return
         }
-        guard url.standardizedFileURL != renderer.video?.url.standardizedFileURL else { return }
+        let openKey = PlayerBridgeSync.canonicalKey(for: url)
+        if (CACurrentMediaTime() - recentBridgeLaunchTime) < 2.0 && recentBridgeURLKeys.contains(openKey) {
+            return
+        }
+        if let pending = PlayerBridgeSync.consumeLaunchOverride(for: url) {
+            let target = pending.targetURL ?? url
+            if !pending.candidateKeys.isEmpty {
+                recentBridgeURLKeys = pending.candidateKeys
+                recentBridgeLaunchTime = CACurrentMediaTime()
+            }
+            if let lid = pending.launchID, lid == lastConsumedLaunchID,
+               let curURL = renderer.video?.url,
+               PlayerBridgeSync.canonicalKey(for: curURL) == PlayerBridgeSync.canonicalKey(for: target) {
+                return
+            }
+            lastConsumedLaunchID = pending.launchID
+            print("[player] open request (with bridge): \(target.path)")
+            loadVideo(target, preConsumedBridge: pending)
+            return
+        }
+        if let curURL = renderer.video?.url,
+           PlayerBridgeSync.canonicalKey(for: curURL) == openKey {
+            return
+        }
         print("[player] open request: \(url.path)")
         loadVideo(url)
     }
@@ -143,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onTop ? self?.hideAccessHelper() : self?.showAccessHelper()
         }
         renderer.overlay = overlay
+        overlay.setWorn(renderer.wornState)
         renderer.onOpenPlaylistEntry = { [weak self] index in
             self?.openPlaylistEntry(at: index)
         }
@@ -173,13 +199,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ? "PS VR2 mirrors the monitor — set it to \u{201C}Extended display\u{201D} in Displays settings"
                     : "Headset not found — power on PS VR2, then restart the player",
                 duration: 3600)
-        }
-
-        if let url = videoURL {
-            loadVideo(url)
-        } else if let pending = PlayerBridgeSync.pollPendingLaunch(), let target = pending.targetURL {
-            lastConsumedLaunchID = pending.launchID
-            loadVideo(target, preConsumedBridge: pending)
         }
 
         let view = PlayerView(frame: screen.frame, device: device)
@@ -278,14 +297,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             view.isPaused = false
         }
 
+        if let url = videoURL {
+            loadVideo(url)
+        } else if let pending = PlayerBridgeSync.pollPendingLaunch(), let target = pending.targetURL {
+            lastConsumedLaunchID = pending.launchID
+            recentBridgeURLKeys = pending.candidateKeys
+            recentBridgeLaunchTime = CACurrentMediaTime()
+            loadVideo(target, preConsumedBridge: pending)
+        }
+
         if renderer.video == nil {
             overlay.openPicker()
         }
 
-        bridgePollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.checkBridgeLaunch()
             self?.checkBridgeCommands()
         }
+        RunLoop.main.add(pollTimer, forMode: .common)
+        bridgePollTimer = pollTimer
 
         print("[player] Controls: Space pause · Fn (PS5) 1× cam / 2× recenter / hold full recenter · R recenter")
         print("[player]           ←/→ ±15s · Shift+←/→ prev/next video · ↑/↓ volume · Z zoom (or cam zoom)")
@@ -322,11 +352,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         remoteControl = rc
         rc.updateStatus(renderer: renderer)
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.remoteControl?.updateStatus(renderer: self.renderer)
             self.syncNowPlayingState()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        statusTimer = timer
     }
 
     private func toggleFnMode() {
@@ -502,9 +534,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let target = pending.targetURL else { return }
         if let lid = pending.launchID, lid == lastConsumedLaunchID { return }
         lastConsumedLaunchID = pending.launchID
+        recentBridgeURLKeys = pending.candidateKeys
+        recentBridgeLaunchTime = CACurrentMediaTime()
         print("[bridge] received live launch request: \(pending.title ?? target.lastPathComponent)")
         loadVideo(target, preConsumedBridge: pending)
-        activatePlayerForHeadset()
+        if renderer?.wornState == true {
+            activatePlayerForHeadset()
+        }
     }
 
     private func checkBridgeCommands() {
@@ -514,6 +550,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch cmd.action {
         case "play_pause":
             playerView?.perform(uiAction: .playPause)
+        case "play":
+            if let p = r.video?.player, p.rate == 0 {
+                playerView?.perform(uiAction: .playPause)
+            }
+        case "pause":
+            if let p = r.video?.player, p.rate != 0 {
+                playerView?.perform(uiAction: .playPause)
+            }
         case "seek_rel":
             let rawDelta = (cmd.value as? NSNumber)?.doubleValue ?? 15.0
             guard rawDelta.isFinite else { break }
@@ -658,8 +702,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         renderer.loopB = nil
 
         let bridgeOverride = preConsumedBridge ?? PlayerBridgeSync.consumeLaunchOverride(for: url)
+        let effectiveURL = bridgeOverride?.targetURL ?? url
         if let lid = bridgeOverride?.launchID {
             lastConsumedLaunchID = lid
+        }
+        if let ov = bridgeOverride, !ov.candidateKeys.isEmpty {
+            recentBridgeURLKeys = ov.candidateKeys
+            recentBridgeLaunchTime = CACurrentMediaTime()
         }
         if let audioPref = bridgeOverride?.audioTarget {
             AudioTargetStore.current = audioPref
@@ -668,52 +717,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             PeekOpacityStore.current = peekPref
         }
 
+        let effectiveKey = PlayerBridgeSync.canonicalKey(for: effectiveURL)
         if let ov = bridgeOverride, !ov.playlist.isEmpty {
             renderer.playlist = ov.playlist
             renderer.autoNext = ov.autoNext
             renderer.playlistIndex = ov.playlist.firstIndex(where: {
-                $0.url.standardizedFileURL == url.standardizedFileURL || $0.url.absoluteString == url.absoluteString
+                PlayerBridgeSync.canonicalKey(for: $0.url) == effectiveKey
             }) ?? 0
         } else if !renderer.playlist.isEmpty, overrideEntry == nil {
             if let idx = renderer.playlist.firstIndex(where: {
-                $0.url.standardizedFileURL == url.standardizedFileURL || $0.url.absoluteString == url.absoluteString
+                PlayerBridgeSync.canonicalKey(for: $0.url) == effectiveKey
             }) {
                 renderer.playlistIndex = idx
             }
         }
 
-        let vs = VideoSource(url: url, device: renderer.device)
-        vs.onUnsupported = { [weak renderer] message in
-            renderer?.overlay?.showOSD(message, duration: 8)
-        }
-        vs.onPlaybackEnded = { [weak self, weak renderer] in
-            guard let self, let renderer else { return }
-            if renderer.autoNext && renderer.playlist.count > 1 {
-                self.playNext(random: false)
-            }
-        }
-        vs.applyAudioRouting()
-        if let saved = (UserDefaults.standard.object(forKey: "volume") as? NSNumber)?.floatValue, saved.isFinite {
-            let clamped = max(0, min(1, saved))
-            vs.player.volume = clamped
-            renderer.masterVolume = clamped
-        }
-        renderer.video = vs
-        renderer.currentTitle = bridgeOverride?.title ?? overrideEntry?.title ?? url.lastPathComponent
-        renderer.overlay?.setCurrentFile(url)
-
-        let seededChapters = bridgeOverride?.chapters ?? overrideEntry?.chapters ?? []
-        let seededBookmarks = bridgeOverride?.bookmarks ?? overrideEntry?.bookmarks ?? []
-        renderer.chapters = seededChapters
-        LibraryFeedbackStore.seedFromLaunch(
-            url: url,
-            favorite: bridgeOverride?.favorite ?? overrideEntry?.favorite,
-            rating: bridgeOverride?.rating ?? overrideEntry?.rating,
-            bookmarks: seededBookmarks)
-        renderer.bookmarks = LibraryFeedbackStore.bookmarks(for: url)
-
-        renderer.detection = PlaybackConfig.detect(from: url.lastPathComponent)
-        let remembered = FormatStore.config(for: url)
+        renderer.detection = PlaybackConfig.detect(from: effectiveURL.lastPathComponent)
+        let remembered = FormatStore.config(for: effectiveURL)
         renderer.hasManualFormatOverride = remembered != nil
         var initialConfig = remembered ?? renderer.detection.config
 
@@ -721,10 +741,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   depth: Float?, zoom: Float?, pitchDeg: Float?, spatial: Bool?) {
             if let p = proj {
                 initialConfig.projection = p
+                renderer.detection.config.projection = p
                 renderer.detection.projectionFromName = true
             }
             if let s = stereo {
                 initialConfig.stereo = s
+                renderer.detection.config.stereo = s
                 renderer.detection.stereoFromName = true
             }
             if let fov {
@@ -761,8 +783,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             applyFormatOverrides(proj: ov.projection, stereo: ov.stereo, fov: ov.fisheyeFovDeg, flip: ov.flipV,
                                  depth: ov.depth, zoom: ov.zoom, pitchDeg: ov.pitchDeg, spatial: ov.spatialAudio)
         }
+        // Set config before renderer.video so config.didSet does not treat initial overrides as a manual FormatStore edit.
         renderer.config = initialConfig
         renderer.tracker.basePitchDeg = initialConfig.pitchDeg
+        renderer.playbackRate = 1.0
+
+        let vs = VideoSource(url: effectiveURL, device: renderer.device, spatialAudio: initialConfig.spatialAudio)
+        vs.onUnsupported = { [weak renderer] message in
+            renderer?.overlay?.showOSD(message, duration: 8)
+        }
+        vs.onPlaybackEnded = { [weak self, weak renderer] in
+            guard let self, let renderer else { return }
+            if renderer.autoNext && renderer.playlist.count > 1 {
+                self.playNext(random: false)
+            }
+        }
+        vs.applyAudioRouting()
+        if let saved = (UserDefaults.standard.object(forKey: "volume") as? NSNumber)?.floatValue, saved.isFinite {
+            let clamped = max(0, min(1, saved))
+            vs.player.volume = clamped
+            renderer.masterVolume = clamped
+        }
+        renderer.video = vs
+        if initialConfig.projection == .wall {
+            renderer.syncWallVideos()
+        }
+        renderer.currentTitle = bridgeOverride?.title ?? overrideEntry?.title ?? effectiveURL.lastPathComponent
+        renderer.overlay?.setCurrentFile(effectiveURL)
+
+        let seededChapters = bridgeOverride?.chapters ?? overrideEntry?.chapters ?? []
+        let seededBookmarks = bridgeOverride?.bookmarks ?? overrideEntry?.bookmarks ?? []
+        renderer.chapters = seededChapters
+        LibraryFeedbackStore.seedFromLaunch(
+            url: effectiveURL,
+            favorite: bridgeOverride?.favorite ?? overrideEntry?.favorite,
+            rating: bridgeOverride?.rating ?? overrideEntry?.rating,
+            bookmarks: seededBookmarks)
+        renderer.bookmarks = LibraryFeedbackStore.bookmarks(for: effectiveURL)
 
         // Track metadata arrives later and fills in what the name left open
         vs.onFormatMetadata = { [weak renderer, weak vs] projectionKind, viewPacking, multiview in
@@ -775,11 +832,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             print("[player] Format from track metadata: \(renderer.config.projection.label), "
                 + "\(renderer.config.stereo.label)")
         }
-        renderer.playbackRate = 1.0
 
-        var resumeTarget: Double? = ResumeStore.position(for: url)
+        var resumeTarget: Double? = ResumeStore.position(for: effectiveURL)
         if bridgeOverride?.resetResume == true {
-            ResumeStore.set(nil, for: url)
+            ResumeStore.set(nil, for: effectiveURL)
             resumeTarget = nil
         } else if let overrideResume = bridgeOverride?.resumeSeconds {
             resumeTarget = overrideResume
@@ -787,11 +843,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var bannerSubtitle: String?
         if let resume = resumeTarget, resume.isFinite, resume > 15 {
             vs.player.seek(to: CMTime(seconds: resume, preferredTimescale: 600),
-                           toleranceBefore: .zero, toleranceAfter: .zero)
+                           toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
             let ts = FormatHelpers.formatDuration(resume)
             bannerSubtitle = "Resumed from \(ts)"
             print("[player] resuming from \(ts)")
-        } else if !url.isFileURL {
+        } else if !effectiveURL.isFileURL {
             bannerSubtitle = "🌐 Streaming"
         }
 
@@ -807,7 +863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncNowPlayingState()
         remoteControl?.updateStatus(renderer: renderer)
         let config = renderer.config
-        print("[player] File: \(renderer.currentTitle ?? url.lastPathComponent)")
+        print("[player] File: \(renderer.currentTitle ?? effectiveURL.lastPathComponent)")
         print("[player] Projection: \(config.projection.label), \(config.stereo.label)"
             + (config.projection == .fisheye ? ", FOV \(config.fisheyeFovDeg)°" : "")
             + (remembered != nil ? " (remembered manual choice)" : ""))

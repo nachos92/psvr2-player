@@ -91,6 +91,31 @@ struct TestRunner {
         check(cmd?.action == "seek_rel" && (cmd?.value as? Int) == 30, "command parsed")
         check(!FileManager.default.fileExists(atPath: cmdURL.path), "consumed vm_command.json removed")
 
+        // 4d. consumeLaunchOverride matches raw_file/target_file across symlinks and preserves candidateKeys
+        let realTarget = tmpDir.appendingPathComponent("real_target.mp4")
+        let rawFile = tmpDir.appendingPathComponent("raw_video.mp4")
+        let linkToRaw = tmpDir.appendingPathComponent("link_raw.mp4")
+        try Data().write(to: realTarget)
+        try Data().write(to: rawFile)
+        try FileManager.default.createSymbolicLink(at: linkToRaw, withDestinationURL: rawFile)
+        let launchFilePayload = """
+        {
+          "launch_id": "id-2",
+          "target_file": "\(realTarget.path)",
+          "raw_file": "\(rawFile.path)",
+          "title": "Test Title"
+        }
+        """
+        try Data(launchFilePayload.utf8).write(to: goodLaunch)
+        let matched = PlayerBridgeSync.consumeLaunchOverride(for: linkToRaw)
+        check(matched?.launchID == "id-2", "symlinked raw_file matched vm_launch.json")
+        check(matched?.targetURL?.standardizedFileURL.path == realTarget.standardizedFileURL.path,
+              "target_file preferred over raw_file")
+        check(matched?.candidateKeys.contains(PlayerBridgeSync.canonicalKey(for: linkToRaw)) == true,
+              "candidateKeys includes canonical raw_file")
+        check(matched?.candidateKeys.contains(PlayerBridgeSync.canonicalKey(for: realTarget)) == true,
+              "candidateKeys includes canonical target_file")
+
         print("Swift unit tests passed!")
     }
 }

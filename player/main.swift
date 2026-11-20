@@ -10,16 +10,15 @@ setbuf(stdout, nil)
 setbuf(stderr, nil)
 
 // Launched from Finder/Dock: no terminal, so write the log to a file.
-// One descriptor shared by both streams so Swift and C log lines stay ordered.
+// One descriptor shared by both streams so Swift and C log lines stay ordered,
+// mirrored into LogStream for the live log view in RemoteControlWindow.
 if isatty(STDOUT_FILENO) == 0 {
     let logPath = ("~/Library/Logs/PSVR2Player.log" as NSString).expandingTildeInPath
     let fd = open(logPath, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
-    if fd >= 0 {
-        dup2(fd, STDOUT_FILENO)
-        dup2(fd, STDERR_FILENO)
-        close(fd)
-    }
+    LogStream.install(mirrorTo: fd)
     print("[player] Started \(Date()); log: \(logPath)")
+} else {
+    LogStream.install(mirrorTo: dup(STDOUT_FILENO))
 }
 
 let args = CommandLine.arguments.dropFirst()

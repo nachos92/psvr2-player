@@ -1,8 +1,116 @@
 // Desktop monitor remote-control window: holds keyboard focus so system dialogs
-// stay visible outside the headset, and provides large-print status + controls.
+// stay visible outside the headset, and provides large-print status + controls
+// plus a live log stream for diagnostics.
 
 import AppKit
 import AVFoundation
+
+enum LogStream {
+    private static let lock = NSLock()
+    private static var lines: [String] = []
+    private static var partialLine = ""
+    private static let maxLines = 400
+    private static var installed = false
+    private static var pendingNotify = false
+    static var onUpdate: (() -> Void)?
+
+    static func install(mirrorTo outFD: Int32) {
+        lock.lock()
+        guard !installed else {
+            lock.unlock()
+            return
+        }
+        installed = true
+        lock.unlock()
+
+        var fds: [Int32] = [0, 0]
+        guard pipe(&fds) == 0 else { return }
+        let readFD = fds[0]
+        let writeFD = fds[1]
+
+        dup2(writeFD, STDOUT_FILENO)
+        dup2(writeFD, STDERR_FILENO)
+        close(writeFD)
+
+        let thread = Thread {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(readFD, &buf, buf.count)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    break
+                }
+                if outFD >= 0 {
+                    var offset = 0
+                    while offset < n {
+                        let written = buf.withUnsafeBytes { raw -> Int in
+                            guard let base = raw.baseAddress else { return -1 }
+                            return Darwin.write(outFD, base.advanced(by: offset), n - offset)
+                        }
+                        if written <= 0 {
+                            if written < 0 && errno == EINTR { continue }
+                            break
+                        }
+                        offset += written
+                    }
+                }
+                let chunk = String(decoding: buf[0..<n], as: UTF8.self)
+                appendChunk(chunk)
+            }
+            close(readFD)
+            if outFD >= 0 {
+                close(outFD)
+            }
+        }
+        thread.name = "local.psvr2player.logstream"
+        thread.qualityOfService = .utility
+        thread.start()
+    }
+
+    private static func appendChunk(_ chunk: String) {
+        var shouldSchedule = false
+        lock.lock()
+        let combined = partialLine + chunk
+        var parts = combined.components(separatedBy: "\n")
+        partialLine = parts.popLast() ?? ""
+        for p in parts {
+            let clean = p.hasSuffix("\r") ? String(p.dropLast()) : p
+            lines.append(clean)
+        }
+        if lines.count > maxLines {
+            lines.removeFirst(lines.count - maxLines)
+        }
+        if !pendingNotify {
+            pendingNotify = true
+            shouldSchedule = true
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                lock.lock()
+                pendingNotify = false
+                lock.unlock()
+                onUpdate?()
+            }
+        }
+    }
+
+    static func snapshotText() -> String {
+        lock.lock()
+        let all = partialLine.isEmpty ? lines : (lines + [partialLine])
+        lock.unlock()
+        return all.joined(separator: "\n")
+    }
+
+    static func clear() {
+        lock.lock()
+        lines.removeAll()
+        partialLine = ""
+        lock.unlock()
+        onUpdate?()
+    }
+}
 
 final class RemoteControlWindow {
     let window: NSWindow
@@ -12,6 +120,10 @@ final class RemoteControlWindow {
     private var remotePassthroughButton: NSButton?
     private var remoteFavButton: NSButton?
     private var remoteStarButtons: [NSButton] = []
+    private var logTextView: NSTextView?
+    private var logScrollView: NSScrollView?
+    private var copyLogButton: NSButton?
+    private var lastRenderedLog = ""
     private var closeObserver: NSObjectProtocol?
 
     var onPrev: (() -> Void)?
@@ -27,8 +139,8 @@ final class RemoteControlWindow {
 
     init?(screen: NSScreen) {
         let vis = screen.visibleFrame
-        let size = NSSize(width: min(860, max(680, vis.width - 40)),
-                          height: min(670, max(560, vis.height - 40)))
+        let size = NSSize(width: min(880, max(680, vis.width - 40)),
+                          height: min(860, max(620, vis.height - 40)))
         let frame = NSRect(
             x: vis.minX + max(0, (vis.width - size.width) / 2),
             y: vis.minY + max(0, (vis.height - size.height) / 2),
@@ -51,10 +163,15 @@ final class RemoteControlWindow {
         }
 
         buildLayout(in: content)
+        refreshLogs()
+        LogStream.onUpdate = { [weak self] in
+            self?.refreshLogs()
+        }
         win.makeKeyAndOrderFront(nil)
     }
 
     func cleanup() {
+        LogStream.onUpdate = nil
         if let closeObserver {
             NotificationCenter.default.removeObserver(closeObserver)
             self.closeObserver = nil
@@ -263,18 +380,84 @@ final class RemoteControlWindow {
         footer.lineBreakMode = .byWordWrapping
         footer.maximumNumberOfLines = 2
 
-        let rootStack = NSStackView(views: [heroCard, toolbar, cardsRow, footer])
+        // 4. Live Log Card
+        let logCard = makeCard(
+            bg: NSColor(calibratedRed: 0.045, green: 0.06, blue: 0.10, alpha: 1.0),
+            border: NSColor(calibratedRed: 0.30, green: 0.40, blue: 0.58, alpha: 0.40))
+        let logHeaderTitle = makeLabel("LIVE LOG", size: 13.5,
+                                       color: NSColor(calibratedRed: 0.58, green: 0.76, blue: 1.0, alpha: 1.0),
+                                       weight: .bold)
+        let copyBtn = NSButton(title: "📋 Copy Log", target: self, action: #selector(remoteCopyLog))
+        copyBtn.bezelStyle = .rounded
+        copyBtn.controlSize = .small
+        copyBtn.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        copyLogButton = copyBtn
+
+        let clearBtn = NSButton(title: "Clear", target: self, action: #selector(remoteClearLog))
+        clearBtn.bezelStyle = .rounded
+        clearBtn.controlSize = .small
+        clearBtn.font = .systemFont(ofSize: 12.5, weight: .medium)
+
+        let logHeader = NSStackView(views: [logHeaderTitle, NSView(), copyBtn, clearBtn])
+        logHeader.orientation = .horizontal
+        logHeader.spacing = 8
+        logHeader.alignment = .centerY
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = true
+        scroll.backgroundColor = NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.07, alpha: 1.0)
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 8
+
+        let tv = NSTextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isRichText = false
+        tv.usesFindPanel = true
+        tv.drawsBackground = false
+        tv.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        tv.textColor = NSColor(calibratedRed: 0.84, green: 0.90, blue: 0.98, alpha: 1.0)
+        tv.textContainerInset = NSSize(width: 8, height: 6)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        scroll.documentView = tv
+        logTextView = tv
+        logScrollView = scroll
+
+        let logStack = NSStackView(views: [logHeader, scroll])
+        logStack.orientation = .vertical
+        logStack.alignment = .leading
+        logStack.spacing = 8
+        logStack.translatesAutoresizingMaskIntoConstraints = false
+        logCard.addSubview(logStack)
+        NSLayoutConstraint.activate([
+            logStack.topAnchor.constraint(equalTo: logCard.topAnchor, constant: 10),
+            logStack.bottomAnchor.constraint(equalTo: logCard.bottomAnchor, constant: -10),
+            logStack.leadingAnchor.constraint(equalTo: logCard.leadingAnchor, constant: 12),
+            logStack.trailingAnchor.constraint(equalTo: logCard.trailingAnchor, constant: -12),
+            logHeader.widthAnchor.constraint(equalTo: logStack.widthAnchor),
+            scroll.widthAnchor.constraint(equalTo: logStack.widthAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 140),
+        ])
+
+        let rootStack = NSStackView(views: [heroCard, toolbar, cardsRow, footer, logCard])
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
-        rootStack.spacing = 14
+        rootStack.spacing = 12
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(rootStack)
 
         NSLayoutConstraint.activate([
-            rootStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+            rootStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
             rootStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
             rootStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
-            rootStack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -14),
+            rootStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
             heroCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             toolbar.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             barRow1.widthAnchor.constraint(equalTo: toolbar.widthAnchor),
@@ -282,7 +465,38 @@ final class RemoteControlWindow {
             barRow3.widthAnchor.constraint(equalTo: toolbar.widthAnchor),
             cardsRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             footer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            logCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
         ])
+    }
+
+    @objc private func remoteCopyLog() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(LogStream.snapshotText(), forType: .string)
+        copyLogButton?.title = "✓ Copied"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.copyLogButton?.title = "📋 Copy Log"
+        }
+    }
+
+    @objc private func remoteClearLog() {
+        LogStream.clear()
+    }
+
+    func refreshLogs() {
+        guard let tv = logTextView, let scroll = logScrollView else { return }
+        let text = LogStream.snapshotText()
+        guard text != lastRenderedLog else { return }
+        lastRenderedLog = text
+
+        let docH = scroll.documentView?.bounds.height ?? 0
+        let visMaxY = scroll.contentView.bounds.maxY
+        let nearBottom = (docH - visMaxY) < 40 || docH <= scroll.contentView.bounds.height + 4
+
+        tv.string = text
+        if nearBottom {
+            tv.scrollToEndOfDocument(nil)
+        }
     }
 
     @objc private func remotePrev() { onPrev?() }

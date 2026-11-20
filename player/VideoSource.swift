@@ -29,6 +29,7 @@ final class SpatialAudioContext {
     }
 
     func processAudio(frames: Int, bufferListInOut: UnsafeMutablePointer<AudioBufferList>) {
+        guard frames > 0 else { return }
         if let snap = stateLock.withLockIfAvailable({ $0 }) {
             lastAudioState = snap
         }
@@ -88,8 +89,8 @@ private let spatialTapFinalize: MTAudioProcessingTapFinalizeCallback = { tap in
     Unmanaged<SpatialAudioContext>.fromOpaque(storage).release()
 }
 
-private let spatialTapProcess: MTAudioProcessingTapProcessCallback = { tap, _, _, bufferListInOut, numberFramesOut, flagsOut in
-    let status = MTAudioProcessingTapGetSourceAudio(tap, numberFramesOut.pointee, bufferListInOut, flagsOut, nil, numberFramesOut)
+private let spatialTapProcess: MTAudioProcessingTapProcessCallback = { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
+    let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
     guard status == noErr else { return }
 
     let storage = MTAudioProcessingTapGetStorage(tap)
@@ -114,10 +115,14 @@ final class VideoSource {
     private(set) var durationSeconds: Double?
     private(set) var audioDeviceID: AudioDeviceID?
     private var endObserver: NSObjectProtocol?
+    private var rateObserver: NSKeyValueObservation?
+    private var itemStatusObserver: NSKeyValueObservation?
     private var saveTimer: Timer?
     private var trackTasks: [Task<Void, Never>] = []
     private var isStopped = false
     private let spatialCtx = SpatialAudioContext()
+    private var spatialTapRequested = false
+    private var hardwareVolumeSupported: Bool?
     let url: URL
     let isWallCompanion: Bool
     var onUnsupported: ((String) -> Void)?
@@ -175,7 +180,7 @@ final class VideoSource {
         return recipes
     }()
 
-    init(url: URL, device: MTLDevice, isWallCompanion: Bool = false) {
+    init(url: URL, device: MTLDevice, isWallCompanion: Bool = false, spatialAudio: Bool = false) {
         self.url = url
         self.isWallCompanion = isWallCompanion
         let item = AVPlayerItem(url: url)
@@ -188,7 +193,9 @@ final class VideoSource {
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
 
         describeTracks(item.asset)
-        if !isWallCompanion {
+        if !isWallCompanion && spatialAudio {
+            spatialTapRequested = true
+            spatialCtx.update(enabled: true, yawRad: 0)
             attachSpatialAudioTap(to: item)
         }
 
@@ -211,6 +218,30 @@ final class VideoSource {
         }
 
         if !isWallCompanion {
+            rateObserver = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] p, _ in
+                guard let self else { return }
+                let statusStr: String
+                switch p.timeControlStatus {
+                case .paused: statusStr = "paused"
+                case .waitingToPlayAtSpecifiedRate:
+                    let reason = p.reasonForWaitingToPlay?.rawValue ?? "unknown"
+                    statusStr = "waiting(\(reason))"
+                case .playing: statusStr = "playing"
+                @unknown default: statusStr = "unknown(\(p.timeControlStatus.rawValue))"
+                }
+                print("[video] timeControlStatus=\(statusStr), rate=\(p.rate), t=\(String(format: "%.2f", p.currentTime().seconds))s")
+                _ = self
+            }
+            itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { item, _ in
+                switch item.status {
+                case .readyToPlay:
+                    print("[video] item readyToPlay (dur=\(item.duration.isNumeric ? String(format: "%.1fs", item.duration.seconds) : "?"))")
+                case .failed:
+                    print("[video] item FAILED: \(item.error?.localizedDescription ?? "unknown error")")
+                default:
+                    break
+                }
+            }
             // Save the position periodically so playback can resume there next time
             saveTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                 self?.savePosition()
@@ -219,6 +250,10 @@ final class VideoSource {
     }
 
     func updateSpatialAudio(enabled: Bool, yawRad: Float) {
+        if enabled && !isWallCompanion && !spatialTapRequested, let item = player.currentItem {
+            spatialTapRequested = true
+            attachSpatialAudioTap(to: item)
+        }
         spatialCtx.update(enabled: enabled, yawRad: yawRad)
     }
 
@@ -372,6 +407,10 @@ final class VideoSource {
         savePosition()
         saveTimer?.invalidate()
         saveTimer = nil
+        rateObserver?.invalidate()
+        rateObserver = nil
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         if let endObserver {
@@ -391,6 +430,10 @@ final class VideoSource {
         if !isStopped {
             for t in trackTasks { t.cancel() }
             saveTimer?.invalidate()
+            rateObserver?.invalidate()
+            rateObserver = nil
+            itemStatusObserver?.invalidate()
+            itemStatusObserver = nil
             player.pause()
             if let endObserver {
                 NotificationCenter.default.removeObserver(endObserver)
@@ -411,11 +454,13 @@ final class VideoSource {
     func routeAudioToMac() {
         player.audioOutputDeviceUniqueID = nil
         audioDeviceID = nil
+        hardwareVolumeSupported = nil
         print("[audio] Audio routed to Mac default output")
     }
 
     func routeAudioToHeadset() {
-        // Find the "PS VR2" audio output via CoreAudio and route sound there
+        // Find the USB "PS VR2" audio output via CoreAudio and route sound there.
+        // DisplayPort/HDMI PS VR2 endpoints (e.g. EDID 4DD9) stall CoreAudio StartIO for ~10s and abort playback.
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -425,6 +470,17 @@ final class VideoSource {
         let count = Int(size) / MemoryLayout<AudioDeviceID>.size
         var ids = [AudioDeviceID](repeating: 0, count: count)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return }
+
+        struct Candidate {
+            let id: AudioDeviceID
+            let name: String
+            let uid: String
+            let transport: UInt32
+            let streamSize: UInt32
+        }
+        var usbCandidate: Candidate?
+        var otherCandidate: Candidate?
+        var allOutputs: [String] = []
 
         for id in ids {
             var nameAddr = AudioObjectPropertyAddress(
@@ -437,37 +493,82 @@ final class VideoSource {
                 AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &nameSize, ptr)
             }
             guard err == noErr else { continue }
-            if (name as String).contains("PS VR2") || (name as String).contains("PSVR2") {
-                // Skip input-only mic devices: routing AVPlayer there stalls playback
-                var streamAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyStreams,
-                    mScope: kAudioObjectPropertyScopeOutput,
-                    mElement: kAudioObjectPropertyElementMain)
-                var streamSize: UInt32 = 0
-                let hasOutput = AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize) == noErr
-                    && streamSize > 0
-                guard hasOutput else {
-                    print("[audio] skipping input-only device: \(name)")
-                    continue
-                }
+            let nameStr = name as String
 
-                var uidAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyDeviceUID,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain)
-                var uid: CFString = "" as CFString
-                var uidSize = UInt32(MemoryLayout<CFString>.size)
-                let uidErr = withUnsafeMutablePointer(to: &uid) { ptr -> OSStatus in
-                    AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &uidSize, ptr)
-                }
-                if uidErr == noErr {
-                    player.audioOutputDeviceUniqueID = uid as String
-                    audioDeviceID = id
-                    print("[audio] Audio routed to headset: \(name)")
-                }
-                return
+            var streamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain)
+            var streamSize: UInt32 = 0
+            let hasOutput = AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize) == noErr
+                && streamSize > 0
+
+            var transAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            var transport: UInt32 = 0
+            var transSize = UInt32(MemoryLayout<UInt32>.size)
+            _ = AudioObjectGetPropertyData(id, &transAddr, 0, nil, &transSize, &transport)
+            let transStr = transport != 0 ? Self.decodeFourCC(transport) : "none"
+
+            if hasOutput {
+                allOutputs.append("\(nameStr)[\(transStr),id=\(id)]")
+            }
+
+            guard nameStr.localizedCaseInsensitiveContains("PS VR2")
+                || nameStr.localizedCaseInsensitiveContains("PSVR2") else { continue }
+
+            var aliveAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsAlive,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            var alive: UInt32 = 1
+            var aliveSize = UInt32(MemoryLayout<UInt32>.size)
+            _ = AudioObjectGetPropertyData(id, &aliveAddr, 0, nil, &aliveSize, &alive)
+
+            var uidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            var uid: CFString = "" as CFString
+            var uidSize = UInt32(MemoryLayout<CFString>.size)
+            let uidErr = withUnsafeMutablePointer(to: &uid) { ptr -> OSStatus in
+                AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &uidSize, ptr)
+            }
+            let uidStr = uidErr == noErr ? (uid as String) : "?"
+
+            print("[audio] candidate PS VR2 device: \(nameStr) (id=\(id), uid=\(uidStr), transport='\(transStr)', outBytes=\(streamSize), alive=\(alive))")
+
+            guard hasOutput, alive != 0, uidErr == noErr else {
+                continue
+            }
+            if transport == kAudioDeviceTransportTypeDisplayPort || transport == kAudioDeviceTransportTypeHDMI {
+                print("[audio] skipping DisplayPort/HDMI PS VR2 device (stalls AVPlayer): \(nameStr)")
+                continue
+            }
+
+            let c = Candidate(id: id, name: nameStr, uid: uidStr, transport: transport, streamSize: streamSize)
+            if transport == kAudioDeviceTransportTypeUSB {
+                if usbCandidate == nil { usbCandidate = c }
+            } else if otherCandidate == nil {
+                otherCandidate = c
             }
         }
+
+        if let best = usbCandidate ?? otherCandidate {
+            let t0 = CACurrentMediaTime()
+            player.audioOutputDeviceUniqueID = best.uid
+            let dtMs = (CACurrentMediaTime() - t0) * 1000
+            audioDeviceID = best.id
+            hardwareVolumeSupported = nil
+            print(String(format: "[audio] Audio routed to headset: %@ (id=%u, uid=%@, transport='%@', dt=%.1fms)",
+                         best.name, best.id, best.uid, Self.decodeFourCC(best.transport), dtMs))
+            return
+        }
+
+        print("[audio] No usable USB PS VR2 output found (outputs: \(allOutputs.joined(separator: ", "))) — using Mac default")
+        routeAudioToMac()
     }
 
     private static let virtualMainVolume = AudioObjectPropertySelector(0x766D_7663) // 'vmvc'
@@ -489,14 +590,17 @@ final class VideoSource {
 
     func deviceVolume() -> Float? {
         guard let id = audioDeviceID else { return nil }
+        if hardwareVolumeSupported == false { return nil }
         for var addr in volumeAddresses {
             guard AudioObjectHasProperty(id, &addr) else { continue }
             var vol: Float32 = 0
             var size = UInt32(MemoryLayout<Float32>.size)
             if AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &vol) == noErr {
+                hardwareVolumeSupported = true
                 return vol
             }
         }
+        hardwareVolumeSupported = false
         return nil
     }
 

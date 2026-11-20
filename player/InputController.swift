@@ -255,21 +255,29 @@ final class PlayerView: MTKView {
 
     func togglePause() {
         guard let r = renderer, let p = r.video?.player else { return }
-        let pausing = p.rate != 0
+        let pausing = p.rate != 0 && p.timeControlStatus != .paused
+        let t0 = CACurrentMediaTime()
         if pausing {
             p.pause()
             if r.overlay?.active != true {
                 r.showVideoInfoBanner(isPaused: true, holdDuration: 3.0)
             }
         } else {
+            if p.rate != 0 && p.timeControlStatus == .paused {
+                p.pause()
+            }
             p.rate = r.playbackRate
             if r.overlay?.active != true {
                 r.showVideoInfoBanner(isPaused: false, holdDuration: 1.6)
             }
         }
+        let dtMs = (CACurrentMediaTime() - t0) * 1000
         r.overlay?.redrawSoon()
         r.onStateSyncNeeded?()
-        print("[player] \(p.rate == 0 ? "pause" : "play")")
+        let reason = p.reasonForWaitingToPlay?.rawValue ?? "none"
+        print(String(format: "[player] %@ (rate=%.2f, tcs=%d, wait=%@, dt=%.1fms)",
+                     p.rate == 0 ? "pause" : "play",
+                     p.rate, p.timeControlStatus.rawValue, reason, dtMs))
     }
 
     func toggleAudioTarget() {
