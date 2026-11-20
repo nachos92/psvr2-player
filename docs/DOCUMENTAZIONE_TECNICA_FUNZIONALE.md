@@ -47,9 +47,10 @@ Paparazzi controlla `PSVR2Player.app` senza alcuna dipendenza di import Python d
 ### 2.3 Controlli Utente & Funzionalità Player
 
 #### Controlli In-Headset (Tasto Fisico `Fn`)
-- **Click Singolo**: Ricentramento orizzontale istantaneo (*yaw*) mantenendo l'orizzonte perfettamente in bolla.
+Il comportamento di default è la modalità **PS5** (commutabile in **Classic** dalla finestra Remote o via bridge `toggle_fn_mode`):
+- **Click Singolo**: Attiva/disattiva il **Passthrough** tramite le due telecamere frontali (60 Hz) per orientarsi nella stanza senza togliere il visore (in modalità `classic` esegue il ricentramento orizzontale).
+- **Doppio Click**: Ricentramento orizzontale istantaneo (*yaw*) mantenendo l'orizzonte perfettamente in bolla (in modalità `classic` attiva/disattiva il Passthrough).
 - **Pressione Prolungata**: Ricentramento completo di orizzonte e inclinazione verticale (*pitch*), ideale da sdraiati o su poltrone reclinate.
-- **Doppio Click**: Attiva/disattiva il **Passthrough** tramite le due telecamere frontali (60 Hz) per orientarsi nella stanza senza togliere il visore.
 - **Sensore di Prossimità**: Auto-ricentramento quando il visore viene indossato.
 
 #### Pannello Flottante In-Headset (`UIOverlay`)
@@ -102,12 +103,26 @@ psvr2-player/
 │   ├── cpsvr2.h                               # Header C pubblico importato da Swift
 │   ├── cpsvr2.c                               # Core USB libusb: SLAM, IMU, calibrazione, luminosità, camere BC4
 │   ├── lut.c                                  # Tabella LUT distorsione ottica PSVR2 (1024x3 float, da Monado)
-│   ├── main.swift                             # AppKit, Metal, AVFoundation, FramePacer/CVDisplayLink, Shader
+│   ├── ShaderTypes.h                          # Struct ShaderUniforms e costanti condivise Swift/Metal
+│   ├── Shader.metal                           # Fragment/Vertex shader Metal (distorsione, YUV->RGB, UI, passthrough)
+│   ├── main.swift                             # Bootstrap CLI e avvio NSApplication
+│   ├── AppDelegate.swift                      # Ciclo di vita app, display, watchdog USB, polling bridge
+│   ├── Renderer.swift                         # Pipeline Metal, FramePacer, state machine Fn/proximity
+│   ├── VideoSource.swift                      # Decodifica AVFoundation, CVMetalTextureCache, SpatialAudioContext
+│   ├── HeadTracker.swift                      # Integrazione SLAM/IMU e luminosità display
+│   ├── MediaFormat.swift                      # Enum Projection/StereoLayout, PlaybackConfig e auto-detection
+│   ├── InputController.swift                  # PlayerView, scorciatoie tastiera, mouse e UIAction
+│   ├── RemoteWindow.swift                     # Finestra RemoteControlWindow sul monitor desktop
 │   ├── overlay.swift                          # UIOverlay CoreGraphics -> texture Metal + picker + format + queue
 │   ├── meta.swift                             # VideoMetaCache, Store locali, PlayerBridgeSync JSON
 │   ├── passthrough.swift                      # Upload diretto frame camere BC4 in texture GPU Metal (.bc4_rUnorm)
-│   └── sweeper.swift                          # WindowSweeper (CGWindowList + Accessibility API)
+│   └── sweeper.swift                          # WindowSweeper (CGWindowList + Accessibility API in background)
+├── tests/
+│   ├── run_tests.sh                           # Runner test unitari C e Swift (make -C player test)
+│   ├── c_core_tests.c                         # Test unitari sul core C e LUT
+│   └── PlayerTests.swift                      # Test unitari su MediaFormat e PlayerBridgeSync
 └── tools/
+    ├── psvr2_usb_common.h                     # Costanti e helper USB condivisi dai tool C
     ├── nebula.swift                           # Generatore panorama environment.jpg
     ├── fix-hev1                               # Remux ffmpeg per file HEVC marcati hev1
     ├── tag-hvc1                               # Retag in-place hev1 -> hvc1 (4 byte) se i parametri traccia sono presenti
@@ -119,7 +134,7 @@ psvr2-player/
 ```
 
 ### 3.2 Core C USB & Tracking (`cpsvr2.c` / `cpsvr2.h` / `lut.c`)
-- **Comunicazione USB**: gestita via `libusb-1.0` su dispositivo `054c:0cde`. Tutte le operazioni sul device handle (`psvr2_start`, `psvr2_stop`, `psvr2_restart`, `psvr2_camera_start`, `psvr2_camera_stop`) sono serializzate su `psvr2ControlQueue` lato Swift; i getter di stato e posa (`psvr2_get_pose`, `psvr2_get_status`, `psvr2_get_motion`, `psvr2_get_predicted_quat`, `psvr2_get_button`, `psvr2_connected`, `psvr2_link_lost`) sono thread-safe per lettura lock-free/atomica ad alta frequenza dal thread di rendering.
+- **Comunicazione USB**: gestita via `libusb-1.0` su dispositivo `054c:0cde`. Tutte le operazioni di ciclo di vita e trasferimenti di controllo (`psvr2_start`, `psvr2_stop`, `psvr2_restart`, `psvr2_set_brightness`, `psvr2_get_distortion_calibration`, `psvr2_camera_start`, `psvr2_camera_stop`) sono serializzate internamente tramite `g_lifecycle_lock` in `cpsvr2.c` (e invocate su `psvr2ControlQueue` lato Swift per non bloccare il thread di rendering); i getter di stato e posa (`psvr2_get_pose`, `psvr2_get_status`, `psvr2_get_motion`, `psvr2_get_predicted_quat`, `psvr2_get_button`, `psvr2_connected`, `psvr2_link_lost`) sono thread-safe per lettura ad alta frequenza dal thread di rendering.
 - **SLAM & Predizione Posa (`psvr2_get_predicted_quat`)**: integra l'ultima posa SLAM valida usando i campioni giroscopici IMU successivi (allineati tramite timestamp VTS condivisi) più l'estrapolazione `lookahead_s` (già rimappata negli assi Monado `x-right, y-up, -z-forward`). Pose più vecchie di `0.5 s` vengono considerate non valide (`psvr2_connected() == 0`).
 - **Camere Passthrough (`psvr2_camera_*`)**: abilitate con comando vendor `0x0B` *dopo* aver effettuato il claim dell'interfaccia 6; lo stream arriva su endpoint `0x87` (signature `'V','I'`), producendo due piani `1024×1016` compressi **BC4** (`PSVR2_CAM_PLANE_BYTES = 1024 * 1016 / 2` byte ciascuno, 4 bit/pixel) a 60 Hz.
 - **Ottica & Distorsione (`lut.c` + `psvr2_get_distortion_calibration`)**: fornisce gli 8 parametri di calibrazione specifici dell'unità e una LUT `1024×3` float `(r, g, b)` usata dallo shader Metal per correggere distorsione a barile/cuscino e aberrazione cromatica.

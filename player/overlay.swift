@@ -30,10 +30,9 @@ final class UIOverlay {
     static let pixelW = texW * texScale
     static let pixelH = texH * texScale
 
-    // Margin around the panel reachable by the cursor (texture fractions; the
-    // same values are hard-coded in the shader) — clicking it hides the panel
-    static let marginU = 0.05
-    static let marginV = 0.10
+    // Margin around the panel reachable by the cursor (shared with ShaderTypes.h)
+    static let marginU = Double(PSVR2_UI_MARGIN_U)
+    static let marginV = Double(PSVR2_UI_MARGIN_V)
 
     private enum PanelMode { case controls, picker, format, queue }
 
@@ -64,7 +63,7 @@ final class UIOverlay {
         case cycleSpeed
         // Comfort & NSFW controls
         case toggleLoop, addBookmark, nextMarker, toggleFavorite
-        case depthDown, depthUp, cycleZoom, cycleBedPitch, toggleSpatial
+        case depthDown, depthUp, cycleZoom, cycleBedPitch, toggleSpatial, cycleSharpness
         // Queue / Library / Rating panel
         case showQueue, queueDone, queueUp, queueDown, queueNext, queueRandom, toggleAutoNext
         case setRating(Int), queueSelectPlaylist(Int), queueSelectMarker(Int)
@@ -112,7 +111,7 @@ final class UIOverlay {
     private var queueScroll = 0
     private let pickerRows = 6
     private let queueRows = 5
-    private let videoExtensions: Set<String> = ["mp4", "m4v", "mov"]
+    private var appObservers: [NSObjectProtocol] = []
 
     // Thumbnails and metadata of video files for the list
     private let metaCache = VideoMetaCache()
@@ -193,13 +192,33 @@ final class UIOverlay {
         redrawSoon()
     }
 
-    init(device: MTLDevice) {
+    init?(device: MTLDevice) {
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: Self.pixelW, height: Self.pixelH, mipmapped: false)
         desc.usage = [.shaderRead]
-        texture = device.makeTexture(descriptor: desc)!
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        texture = tex
         metaCache.onUpdate = { [weak self] in self?.redrawSoon() }
+        appObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.hide()
+        })
+        appObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.hide()
+        })
         buildControlButtons()
+    }
+
+    deinit {
+        if mouseCaptured {
+            releaseMouse(restorePosition: false)
+        }
+        for obs in appObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     // MARK: - Buttons: controls mode
@@ -229,7 +248,7 @@ final class UIOverlay {
             Button(rect: rectInRow(5, 0, cols: 6), label: { "⏭ Next" }, action: .ui(.nextVideo)),
             // Row 1: Play/Pause, Volume, Recenter, Passthrough Cam
             Button(rect: rectInRow(0, 1, cols: 5), label: { [weak self] in
-                (self?.renderer?.video?.player.rate ?? 0) == 0 ? "▶ Play" : "❚❚ Pausa"
+                (self?.renderer?.video?.player.rate ?? 0) == 0 ? "▶ Play" : "❚❚ Pause"
             }, action: .ui(.playPause), style: .primary),
             Button(rect: rectInRow(1, 1, cols: 5), label: { "Vol −" }, action: .ui(.volDown)),
             Button(rect: rectInRow(2, 1, cols: 5), label: { "Vol +" }, action: .ui(.volUp)),
@@ -339,7 +358,8 @@ final class UIOverlay {
             ("FOV −", .fovDown, false),
             ("FOV +", .fovUp, false),
             (cfg?.flipV ?? 1 < 0 ? "Flip: on" : "Flip: off", .toggleFlip, cfg?.flipV ?? 1 < 0),
-            (AudioTargetStore.current == .headset ? "🎧 Visore" : "🔊 Mac", .ui(.toggleAudioTarget), AudioTargetStore.current == .mac),
+            ("✨ Focus: \(SharpnessStore.current.label)", .cycleSharpness, SharpnessStore.current != .off),
+            (AudioTargetStore.current == .headset ? "🎧 Headset" : "🔊 Mac", .ui(.toggleAudioTarget), AudioTargetStore.current == .mac),
         ])
 
         buttons.append(Button(
@@ -397,10 +417,7 @@ final class UIOverlay {
                     highlighted: isCur))
             } else {
                 let m = markers[idx]
-                let s = max(0, Int(m.time.rounded()))
-                let ts = s >= 3600
-                    ? String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
-                    : String(format: "%d:%02d", s / 60, s % 60)
+                let ts = FormatHelpers.formatDuration(m.time)
                 let icon = m.isBookmark ? "🔖 " : "🎬 "
                 buttons.append(Button(
                     rect: CGRect(x: x0, y: y, width: w, height: rowH),
@@ -428,14 +445,15 @@ final class UIOverlay {
 
     // MARK: - Buttons: file picker mode
 
-    // File opened from a command-line argument
+    // File opened from a command-line argument or external launch
     func setCurrentFile(_ url: URL) {
         currentFile = url
-        // Opened from outside (Finder, Dock) while the file list was showing
+        // Opened from outside (Finder, Dock, VM bridge) while the file list was showing
         if mode == .picker {
             mode = .controls
             buildControlButtons()
             metaCache.cancelPending()
+            hide()
             redrawSoon()
         }
     }
@@ -456,12 +474,15 @@ final class UIOverlay {
                 dir = url
             }
         }
-        if dir == nil {
+        let targetDir: URL
+        if let dir {
+            targetDir = dir
+        } else {
             let movies = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies")
-            dir = FileManager.default.fileExists(atPath: movies.path)
+            targetDir = FileManager.default.fileExists(atPath: movies.path)
                 ? movies : FileManager.default.homeDirectoryForCurrentUser
         }
-        loadDir(dir!)
+        loadDir(targetDir)
         if !active {
             show()
         }
@@ -484,7 +505,6 @@ final class UIOverlay {
         buildPickerButtons()
         redrawSoon()
 
-        let exts = videoExtensions
         DispatchQueue.global(qos: .userInitiated).async {
             var entries: [PickerEntry] = []
             if dir.path == "/" {
@@ -498,9 +518,15 @@ final class UIOverlay {
 
             // Resolve symlinks: /Volumes/Macintosh HD points to /
             let target = dir.resolvingSymlinksInPath()
-            let contents = (try? FileManager.default.contentsOfDirectory(
-                at: target, includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles])) ?? []
+            let contents: [URL]
+            do {
+                contents = try FileManager.default.contentsOfDirectory(
+                    at: target, includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles])
+            } catch {
+                print("[picker] failed to list \(target.path): \(error.localizedDescription)")
+                contents = []
+            }
 
             var dirs: [PickerEntry] = []
             var files: [PickerEntry] = []
@@ -512,7 +538,7 @@ final class UIOverlay {
                 }
                 if isDirObjC.boolValue {
                     dirs.append(PickerEntry(url: url, isDir: true, name: url.lastPathComponent))
-                } else if exts.contains(url.pathExtension.lowercased()) {
+                } else if VideoFileFilter.isVideoFile(url) {
                     files.append(PickerEntry(url: url, isDir: false, name: url.lastPathComponent))
                 }
             }
@@ -759,7 +785,6 @@ final class UIOverlay {
     func releaseMouseToDesktop() {
         releaseMouse(restorePosition: false)
         CGAssociateMouseAndMouseCursorPosition(1)
-        NSCursor.unhide()
         let cur = CGEvent(source: nil)?.location
         if let deskRect = desktopScreenRect, let cur, deskRect.contains(cur) {
             return
@@ -822,6 +847,7 @@ final class UIOverlay {
         case .ui(let action):
             return action
         case .pickerEntry(let i):
+            guard i >= 0, i < pickerEntries.count else { break }
             let entry = pickerEntries[i]
             if entry.isDir {
                 loadDir(entry.url)
@@ -912,14 +938,14 @@ final class UIOverlay {
             if mode == .queue { buildQueueButtons() } else { buildControlButtons() }
             redrawSoon()
         case .depthDown:
-            if let r = renderer {
+            if let r = renderer, r.video != nil, r.config.stereo != .mono {
                 r.config.depth -= 0.005
                 r.overlay?.showOSD(String(format: "Depth: %+.3f", r.config.depth))
                 buildFormatButtons()
                 redrawSoon()
             }
         case .depthUp:
-            if let r = renderer {
+            if let r = renderer, r.video != nil, r.config.stereo != .mono {
                 r.config.depth += 0.005
                 r.overlay?.showOSD(String(format: "Depth: %+.3f", r.config.depth))
                 buildFormatButtons()
@@ -940,6 +966,10 @@ final class UIOverlay {
                 buildFormatButtons()
                 redrawSoon()
             }
+        case .cycleSharpness:
+            renderer?.cycleSharpness()
+            buildFormatButtons()
+            redrawSoon()
         case .showQueue:
             mode = .queue
             buildQueueButtons()
@@ -1050,10 +1080,7 @@ final class UIOverlay {
 
     private func timeString(_ t: CMTime) -> String {
         guard t.isNumeric else { return "--:--" }
-        let s = Int(t.seconds.rounded())
-        return s >= 3600
-            ? String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
-            : String(format: "%d:%02d", s / 60, s % 60)
+        return FormatHelpers.formatDuration(t.seconds)
     }
 
     // The panel is redrawn on the render thread's time budget (up to 30 times
@@ -1062,7 +1089,7 @@ final class UIOverlay {
     private lazy var drawContext: CGContext? = CGContext(
         data: nil, width: Self.pixelW, height: Self.pixelH,
         bitsPerComponent: 8, bytesPerRow: Self.pixelW * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
             | CGBitmapInfo.byteOrder32Little.rawValue)
     private lazy var drawGraphicsContext: NSGraphicsContext? =
@@ -1190,7 +1217,9 @@ final class UIOverlay {
             ctx.setLineWidth(1.2)
             ctx.strokePath()
 
-            if case .pickerEntry(let idx) = b.action, !pickerEntries[idx].isDir {
+            if case .pickerEntry(let idx) = b.action,
+               idx >= 0, idx < pickerEntries.count,
+               !pickerEntries[idx].isDir {
                 drawVideoRow(ctx, rect: b.rect, entry: pickerEntries[idx])
                 continue
             }
@@ -1236,7 +1265,7 @@ final class UIOverlay {
                          color: NSColor(calibratedRed: 0.93, green: 0.96, blue: 1.0, alpha: 1.0),
                          centered: false)
             } else {
-                drawText("Nessun file aperto", in: headerLeft, size: 25, color: NSColor(white: 0.7, alpha: 1), centered: false)
+                drawText("No file open", in: headerLeft, size: 25, color: NSColor(white: 0.7, alpha: 1), centered: false)
             }
         case .picker:
             let path = pickerDir.path
@@ -1399,8 +1428,11 @@ final class UIOverlay {
         guard alpha > 0.01 else { return }
 
         ctx.saveGState()
-        ctx.setAlpha(CGFloat(alpha))
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        let needsTransparencyLayer = alpha < 0.99
+        if needsTransparencyLayer {
+            ctx.setAlpha(CGFloat(alpha))
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        }
 
         if let b = bannerInfo {
             let cardW = 860.0, cardH = 114.0
@@ -1426,7 +1458,7 @@ final class UIOverlay {
                 ctx.setFillColor(CGColor(red: 0.22, green: 0.44, blue: 0.94, alpha: 0.95))
             }
             ctx.fillPath()
-            drawText(b.isPaused ? "❚❚ PAUSA" : "▶ PLAY", in: badgeRect, size: 21, color: .white)
+            drawText(b.isPaused ? "❚❚ PAUSE" : "▶ PLAY", in: badgeRect, size: 21, color: .white)
 
             // Video title
             let titleRect = CGRect(x: badgeRect.maxX + 12, y: rect.maxY - 56,
@@ -1441,10 +1473,10 @@ final class UIOverlay {
                     let posStr = timeString(CMTime(seconds: pos, preferredTimescale: 600))
                     metaParts.append("\(posStr) / \(durStr)")
                 } else {
-                    metaParts.append("Durata \(durStr)")
+                    metaParts.append("Duration \(durStr)")
                 }
             } else {
-                metaParts.append("Durata --:--")
+                metaParts.append("Duration --:--")
             }
             if let sub = b.subtitle, !sub.isEmpty {
                 metaParts.append(sub)
@@ -1457,7 +1489,7 @@ final class UIOverlay {
                 let stars = b.rating > 0
                     ? String(repeating: "★", count: b.rating) + String(repeating: "☆", count: max(0, 5 - b.rating))
                     : ""
-                let favStr = b.favorite ? (stars.isEmpty ? "❤️ Preferito" : "  ❤️") : ""
+                let favStr = b.favorite ? (stars.isEmpty ? "❤️ Favorite" : "  ❤️") : ""
                 let rateRect = CGRect(x: rect.maxX - 310, y: rect.minY + 14, width: 292, height: 36)
                 drawText(stars + favStr, in: rateRect, size: 24,
                          color: b.rating > 0
@@ -1488,7 +1520,9 @@ final class UIOverlay {
             drawText(text, in: rect, size: fontSize, color: .white)
         }
 
-        ctx.endTransparencyLayer()
+        if needsTransparencyLayer {
+            ctx.endTransparencyLayer()
+        }
         ctx.restoreGState()
     }
 

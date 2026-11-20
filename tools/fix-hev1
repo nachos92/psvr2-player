@@ -17,9 +17,10 @@
 # A file with the _hvc1 suffix appears next to the original.
 
 set -u
+setopt extended_glob
 
-if ! command -v ffmpeg >/dev/null; then
-	echo "ffmpeg is required: brew install ffmpeg" >&2
+if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+	echo "ffmpeg and ffprobe are required: brew install ffmpeg" >&2
 	exit 1
 fi
 
@@ -37,11 +38,19 @@ fi
 typeset -a files
 for arg in "$@"; do
 	if [[ -d "$arg" ]]; then
-		files+=("$arg"/**/*.(mp4|mov|m4v)(N))
+		files+=("$arg"/**/*.(#i)(mp4|mov|m4v)(N))
 	else
 		files+=("$arg")
 	fi
 done
+
+current_out=""
+cleanup() {
+	if [[ -n "$current_out" && -e "$current_out" ]]; then
+		rm -f "$current_out"
+	fi
+}
+trap cleanup INT TERM
 
 echo "Files to check: ${#files[@]}"
 if (( dry_run )); then
@@ -49,7 +58,7 @@ if (( dry_run )); then
 	for f in "${files[@]}"; do
 		[[ -f "$f" ]] || continue
 		tag=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_tag_string \
-			-of default=nw=1:nk=1 "$f" 2>/dev/null)
+			-of default=nw=1:nk=1 "$f" 2>/dev/null || true)
 		if [[ "$tag" == "hev1" ]]; then
 			size=$(du -h "$f" | cut -f1)
 			echo "  needs remuxing ($size): $f"
@@ -64,7 +73,11 @@ for f in "${files[@]}"; do
 	[[ -f "$f" ]] || continue
 
 	tag=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_tag_string \
-		-of default=nw=1:nk=1 "$f" 2>/dev/null)
+		-of default=nw=1:nk=1 "$f" 2>/dev/null || true)
+	if [[ -z "$tag" ]]; then
+		echo "· ${f:t} — no video stream or ffprobe error, skipping"
+		continue
+	fi
 	if [[ "$tag" != "hev1" ]]; then
 		echo "· ${f:t} — tag $tag, no remuxing needed"
 		continue
@@ -77,11 +90,14 @@ for f in "${files[@]}"; do
 	fi
 
 	echo "→ ${f:t} → ${out:t}"
-	if ffmpeg -v error -stats -i "$f" -map 0 -c copy -tag:v hvc1 \
+	current_out="$out"
+	if ffmpeg -v error -stats -i "$f" -map 0 -c copy -tag:v:0 hvc1 \
 		-movflags +faststart "$out"; then
+		current_out=""
 		echo "  done"
 	else
 		echo "  ERROR" >&2
 		rm -f "$out"
+		current_out=""
 	fi
 done

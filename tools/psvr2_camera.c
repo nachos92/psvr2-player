@@ -20,9 +20,7 @@
 #include <ctype.h>
 #include <signal.h>
 #include <libusb.h>
-
-#define PSVR2_VID 0x054C
-#define PSVR2_PID 0x0CDE
+#include "psvr2_usb_common.h"
 
 #pragma pack(push, 1)
 struct image_data_hdr {
@@ -37,40 +35,15 @@ struct image_data_hdr {
 	uint8_t unk2[20];
 	uint8_t unk3[192];
 };
-
-struct control_payload {
-	uint8_t report_id;
-	uint8_t zero;
-	uint16_t subcmd;
-	uint16_t length;
-	uint16_t zero2;
-	uint8_t data[504];
-};
 #pragma pack(pop)
 
 static volatile sig_atomic_t stop = 0;
 static void on_sigint(int sig) { (void)sig; stop = 1; }
 
-static int send_cmd(libusb_device_handle *dev, uint8_t report_id,
-                    const uint8_t *data, uint16_t len)
-{
-	struct control_payload p;
-	memset(&p, 0, sizeof(p));
-	p.report_id = report_id;
-	p.subcmd = 1;
-	p.length = len;
-	if (data != NULL && len > 0) {
-		memcpy(p.data, data, len);
-	}
-	int ret = libusb_control_transfer(dev, 0x42, 0x09, 0, 0,
-	                                  (unsigned char *)&p, len + 8, 2000);
-	return ret < 0 ? ret : 0;
-}
-
 static void camera_power(libusb_device_handle *dev, int on)
 {
 	uint8_t data[8] = {1, 0, 0, 0, (uint8_t)(on ? 0x10 : 0x05), 0, 0, 0};
-	send_cmd(dev, 0x0B, data, sizeof(data));
+	psvr2_send_cmd(dev, 0x0B, data, sizeof(data));
 }
 
 /* Listen on an endpoint, print the packet signatures encountered */
@@ -111,11 +84,14 @@ static int listen_ep(libusb_device_handle *dev, int ep, int type, int tries,
 				snprintf(path, sizeof(path), "%s.%d", outPath, saved);
 				FILE *f = fopen(path, "wb");
 				if (f != NULL) {
-					fwrite(buf, 1, transferred, f);
+					if (fwrite(buf, 1, (size_t)transferred, f) == (size_t)transferred) {
+						printf("      >>> frame %d: %s (hdr %02x %02x %02x %02x %02x %02x)\n",
+						       saved, path, buf[16], buf[17], buf[18], buf[19], buf[20], buf[21]);
+						saved++;
+					} else {
+						fprintf(stderr, "      >>> write error on %s\n", path);
+					}
 					fclose(f);
-					printf("      >>> frame %d: %s (hdr %02x %02x %02x %02x %02x %02x)\n",
-					       saved, path, buf[16], buf[17], buf[18], buf[19], buf[20], buf[21]);
-					saved++;
 				}
 			}
 			*foundVI = 1;
@@ -137,24 +113,31 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_sigint);
 	const char *outPath = argc > 1 ? argv[1] : NULL;
 
+	int exit_code = 1;
 	libusb_context *ctx = NULL;
-	libusb_init(&ctx);
-	libusb_device_handle *dev = libusb_open_device_with_vid_pid(ctx, PSVR2_VID, PSVR2_PID);
+	libusb_device_handle *dev = NULL;
+	struct libusb_config_descriptor *cfg = NULL;
+
+	int ret = libusb_init(&ctx);
+	if (ret < 0) {
+		fprintf(stderr, "libusb_init: %s\n", libusb_error_name(ret));
+		return 1;
+	}
+	dev = libusb_open_device_with_vid_pid(ctx, PSVR2_VID, PSVR2_PID);
 	if (dev == NULL) {
 		fprintf(stderr, "PSVR2 not found\n");
-		return 1;
+		goto cleanup;
 	}
 
 	/* Enable both gaze and cameras: image_type 6 comes along with the eye stream */
-	send_cmd(dev, 0x0C, NULL, 0);
+	psvr2_send_cmd(dev, 0x0C, NULL, 0);
 	camera_power(dev, 1);
 	printf("Enable commands sent (0x0C gaze, 0x0B cameras)\n\n");
 
 	libusb_device *d = libusb_get_device(dev);
-	struct libusb_config_descriptor *cfg;
 	if (libusb_get_active_config_descriptor(d, &cfg) < 0) {
 		fprintf(stderr, "config descriptor unavailable\n");
-		return 1;
+		goto cleanup;
 	}
 
 	int foundVI = 0;
@@ -195,8 +178,11 @@ int main(int argc, char **argv)
 	    : "=== No VI frames found ===");
 
 	camera_power(dev, 0);
-	libusb_free_config_descriptor(cfg);
-	libusb_close(dev);
-	libusb_exit(ctx);
-	return 0;
+	exit_code = 0;
+
+cleanup:
+	if (cfg != NULL) libusb_free_config_descriptor(cfg);
+	if (dev != NULL) libusb_close(dev);
+	if (ctx != NULL) libusb_exit(ctx);
+	return exit_code;
 }

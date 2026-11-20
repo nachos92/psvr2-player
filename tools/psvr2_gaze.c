@@ -12,15 +12,15 @@
  * without it the gaze direction may be inaccurate, but validity/blink/pupil
  * should still be readable.
  */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <signal.h>
 #include <time.h>
 #include <libusb.h>
+#include "psvr2_usb_common.h"
 
-#define PSVR2_VID 0x054C
-#define PSVR2_PID 0x0CDE
 #define GAZE_INTERFACE 5
 #define GAZE_ENDPOINT 0x85
 
@@ -83,32 +83,13 @@ typedef struct {
 	foveated_gaze_t foveated;
 } gaze_status_t;
 
-#pragma pack(push, 1)
-struct control_payload {
-	uint8_t report_id;
-	uint8_t zero;
-	uint16_t subcmd;
-	uint16_t length;
-	uint16_t zero2;
-	uint8_t data[504];
-};
-#pragma pack(pop)
-
 static volatile sig_atomic_t stop = 0;
 static void on_sigint(int sig) { (void)sig; stop = 1; }
 
 /* Enable the gaze stream: SET variant of ControlCommand from the Toolkit */
 static int gaze_enable(libusb_device_handle *dev)
 {
-	struct control_payload p;
-	memset(&p, 0, sizeof(p));
-	p.report_id = 0x0C;
-	p.subcmd = 1;
-	p.length = 0;
-
-	int ret = libusb_control_transfer(dev, 0x42, 0x09, 0, 0,
-	                                  (unsigned char *)&p, 8, 1000);
-	return ret < 0 ? ret : 0;
+	return psvr2_send_cmd(dev, 0x0C, NULL, 0);
 }
 
 int main(void)
@@ -116,19 +97,28 @@ int main(void)
 	signal(SIGINT, on_sigint);
 	printf("gaze_status_t size: 0x%zx (expected 0x148)\n", sizeof(gaze_status_t));
 
+	int exit_code = 1;
 	libusb_context *ctx = NULL;
-	libusb_init(&ctx);
-	libusb_device_handle *dev = libusb_open_device_with_vid_pid(ctx, PSVR2_VID, PSVR2_PID);
+	libusb_device_handle *dev = NULL;
+	int claimed = 0;
+
+	int ret = libusb_init(&ctx);
+	if (ret < 0) {
+		fprintf(stderr, "libusb_init: %s\n", libusb_error_name(ret));
+		return 1;
+	}
+	dev = libusb_open_device_with_vid_pid(ctx, PSVR2_VID, PSVR2_PID);
 	if (dev == NULL) {
 		fprintf(stderr, "PSVR2 not found\n");
-		return 1;
+		goto cleanup;
 	}
 	if (libusb_claim_interface(dev, GAZE_INTERFACE) != 0) {
 		fprintf(stderr, "interface %d is busy (close the player)\n", GAZE_INTERFACE);
-		return 1;
+		goto cleanup;
 	}
+	claimed = 1;
 
-	int ret = gaze_enable(dev);
+	ret = gaze_enable(dev);
 	printf("Gaze enable command: %s\n",
 	       ret == 0 ? "sent" : libusb_error_name(ret));
 	printf("Reading the stream (Ctrl+C to exit)...\n\n");
@@ -158,7 +148,9 @@ int main(void)
 		gaze_status_t *g = (gaze_status_t *)buf;
 		if (g->magic[0] != 'G' || g->magic[1] != 'S') {
 			if (packets < 4) {
-				printf("not a GS packet: %c%c (%d bytes)\n", g->magic[0], g->magic[1], transferred);
+				char c0 = isprint(g->magic[0]) ? (char)g->magic[0] : '.';
+				char c1 = isprint(g->magic[1]) ? (char)g->magic[1] : '.';
+				printf("not a GS packet: %c%c (%d bytes)\n", c0, c1, transferred);
 			}
 			continue;
 		}
@@ -189,9 +181,11 @@ int main(void)
 	} else {
 		printf("=== Gaze did not start: the stream is silent or uses another format ===\n");
 	}
+	exit_code = 0;
 
-	libusb_release_interface(dev, GAZE_INTERFACE);
-	libusb_close(dev);
-	libusb_exit(ctx);
-	return 0;
+cleanup:
+	if (claimed) libusb_release_interface(dev, GAZE_INTERFACE);
+	if (dev != NULL) libusb_close(dev);
+	if (ctx != NULL) libusb_exit(ctx);
+	return exit_code;
 }

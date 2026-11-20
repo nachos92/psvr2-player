@@ -1,12 +1,16 @@
 /* PSVR2 C core: reading headset SLAM poses via libusb (protocol from the Monado driver). */
 #pragma once
 
+#include "ShaderTypes.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define PSVR2_DISTORTION_LUT_LEN 1024
+
 /* Start: opens the device, claims the interfaces, starts the read thread.
- * Returns 0 on success. */
+ * Returns 0 on success. Thread-safe (serialized internally). */
 int psvr2_start(void);
 
 void psvr2_stop(void);
@@ -16,9 +20,9 @@ void psvr2_stop(void);
 int psvr2_link_lost(void);
 
 /* psvr2_stop() + psvr2_start(), for reconnecting after the link is lost;
- * a missing device is not logged. Like start/stop and the camera calls it
- * touches the device handle: call all of them from one serial queue (the
- * getters are safe from any thread). Returns 0 on success. */
+ * a missing device is not logged. Serialized internally with other lifecycle
+ * and control calls, though callers should still invoke blocking USB operations
+ * off the main/render thread. Returns 0 on success. */
 int psvr2_restart(void);
 
 /* 1 — the headset is connected and poses are coming in. Here and in the pose
@@ -30,7 +34,8 @@ int psvr2_connected(void);
  * quat_wxyz: w, x, y, z as in the USB packet; pos_xyz: meters. Returns 1 if the pose is valid. */
 int psvr2_get_pose(float quat_wxyz[4], float pos_xyz[3]);
 
-/* Proximity sensor (headset is worn) and IPD in mm. */
+/* Proximity sensor (headset is worn) and IPD in mm.
+ * Returns 0 if fresh data is available, -1 if disconnected or stale. */
 int psvr2_get_status(int *proximity, int *ipd_mm);
 
 /* Angular velocity (rad/s, axes match the quaternion after Monado mapping)
@@ -44,7 +49,7 @@ int psvr2_get_motion(float gyro_radps[3], double *slam_age_s);
  * needed in the caller. Returns 1 if the pose is valid. */
 int psvr2_get_predicted_quat(float lookahead_s, float out_wxyz[4]);
 
-/* Fn button on the headset: 1 — pressed. */
+/* Fn button on the headset: 1 — pressed, 0 — released or disconnected/stale. */
 int psvr2_get_button(void);
 
 /* Display brightness 0..1. */

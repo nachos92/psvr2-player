@@ -16,9 +16,7 @@
 #include <string.h>
 #include <time.h>
 #include <libusb.h>
-
-#define PSVR2_VID 0x054C
-#define PSVR2_PID 0x0CDE
+#include "psvr2_usb_common.h"
 
 static const char *type_name(uint8_t attr)
 {
@@ -29,13 +27,6 @@ static const char *type_name(uint8_t attr)
 	case LIBUSB_TRANSFER_TYPE_INTERRUPT: return "interrupt";
 	}
 	return "?";
-}
-
-static double now_s(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
 static void listen_endpoint(libusb_device_handle *dev,
@@ -62,8 +53,8 @@ static void listen_endpoint(libusb_device_handle *dev,
 	uint8_t first[32] = {0};
 	int err = 0;
 
-	double t0 = now_s();
-	while (now_s() - t0 < 2.0) {
+	double t0 = psvr2_now_s();
+	while (psvr2_now_s() - t0 < 2.0) {
 		int transferred = 0;
 		int ret = (type == LIBUSB_TRANSFER_TYPE_BULK)
 		    ? libusb_bulk_transfer(dev, ep->bEndpointAddress, buf, sizeof(buf),
@@ -108,23 +99,30 @@ static void listen_endpoint(libusb_device_handle *dev,
 
 int main(void)
 {
+	int exit_code = 1;
 	libusb_context *ctx = NULL;
+	libusb_device_handle *dev = NULL;
+	struct libusb_config_descriptor *cfg = NULL;
+
 	int ret = libusb_init(&ctx);
 	if (ret < 0) {
 		fprintf(stderr, "libusb_init: %s\n", libusb_error_name(ret));
 		return 1;
 	}
 
-	libusb_device_handle *dev = libusb_open_device_with_vid_pid(ctx, PSVR2_VID, PSVR2_PID);
+	dev = libusb_open_device_with_vid_pid(ctx, PSVR2_VID, PSVR2_PID);
 	if (dev == NULL) {
 		fprintf(stderr, "PSVR2 (%04x:%04x) not found. Is the adapter's USB plugged in?\n",
 		        PSVR2_VID, PSVR2_PID);
-		return 1;
+		goto cleanup;
 	}
 
 	libusb_device *d = libusb_get_device(dev);
-	struct libusb_device_descriptor dd;
-	libusb_get_device_descriptor(d, &dd);
+	struct libusb_device_descriptor dd = {0};
+	if (libusb_get_device_descriptor(d, &dd) < 0) {
+		fprintf(stderr, "device descriptor unavailable\n");
+		goto cleanup;
+	}
 
 	static const char *speeds[] = {"?", "1.5 Mbit", "12 Mbit", "480 Mbit",
 	                               "5 Gbit", "10 Gbit", "20 Gbit"};
@@ -132,11 +130,10 @@ int main(void)
 	printf("Device %04x:%04x, USB speed: %s\n", dd.idVendor, dd.idProduct,
 	       (sp >= 0 && sp <= 6) ? speeds[sp] : "?");
 
-	struct libusb_config_descriptor *cfg;
 	ret = libusb_get_active_config_descriptor(d, &cfg);
 	if (ret < 0) {
 		fprintf(stderr, "config descriptor: %s\n", libusb_error_name(ret));
-		return 1;
+		goto cleanup;
 	}
 	printf("Interfaces in active configuration: %d\n\n", cfg->bNumInterfaces);
 
@@ -197,9 +194,12 @@ int main(void)
 		libusb_release_interface(dev, num);
 	}
 
-	libusb_free_config_descriptor(cfg);
-	libusb_close(dev);
-	libusb_exit(ctx);
+	exit_code = 0;
 	printf("\nDone.\n");
-	return 0;
+
+cleanup:
+	if (cfg != NULL) libusb_free_config_descriptor(cfg);
+	if (dev != NULL) libusb_close(dev);
+	if (ctx != NULL) libusb_exit(ctx);
+	return exit_code;
 }

@@ -15,9 +15,7 @@
 #include <string.h>
 #include <signal.h>
 #include <libusb.h>
-
-#define PSVR2_VID 0x054C
-#define PSVR2_PID 0x0CDE
+#include "psvr2_usb_common.h"
 
 #define SLAM_INTERFACE 3
 #define SLAM_ENDPOINT 0x83
@@ -85,16 +83,23 @@ static int get_control(libusb_device_handle *dev, uint16_t report_id, uint8_t su
                        uint8_t *out, uint32_t size)
 {
 	struct sie_ctrl_pkt pkt = {0};
+	if (out == NULL || size > sizeof(pkt.data)) {
+		return LIBUSB_ERROR_INVALID_PARAM;
+	}
 	pkt.report_id = report_id;
 	pkt.subcmd = subcmd;
 	pkt.len = size;
 
 	int ret = libusb_control_transfer(dev,
-	    LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_ENDPOINT | LIBUSB_ENDPOINT_IN,
-	    0x1, report_id, 0x0, (unsigned char *)&pkt, size + 8, 1000);
+	    (uint8_t)LIBUSB_REQUEST_TYPE_VENDOR | (uint8_t)LIBUSB_RECIPIENT_ENDPOINT | (uint8_t)LIBUSB_ENDPOINT_IN,
+	    0x1, report_id, 0x0, (unsigned char *)&pkt, (uint16_t)(size + 8), 1000);
 	if (ret < 0) {
 		fprintf(stderr, "control get 0x%x failed: %s\n", report_id, libusb_error_name(ret));
 		return ret;
+	}
+	if ((uint32_t)ret < size + 8) {
+		fprintf(stderr, "control get 0x%x short read: %d bytes\n", report_id, ret);
+		return LIBUSB_ERROR_IO;
 	}
 	memcpy(out, pkt.data, size);
 	return 0;
@@ -104,38 +109,45 @@ int main(void)
 {
 	signal(SIGINT, on_sigint);
 
+	int exit_code = 1;
 	libusb_context *ctx = NULL;
+	libusb_device_handle *dev = NULL;
+	int status_claimed = 0;
+	int slam_claimed = 0;
+
 	int ret = libusb_init(&ctx);
 	if (ret < 0) {
 		fprintf(stderr, "libusb_init: %s\n", libusb_error_name(ret));
 		return 1;
 	}
 
-	libusb_device_handle *dev = libusb_open_device_with_vid_pid(ctx, PSVR2_VID, PSVR2_PID);
+	dev = libusb_open_device_with_vid_pid(ctx, PSVR2_VID, PSVR2_PID);
 	if (dev == NULL) {
 		fprintf(stderr, "Failed to open PSVR2 (%04x:%04x). Is the adapter's USB plugged in?\n",
 		        PSVR2_VID, PSVR2_PID);
-		return 1;
+		goto cleanup;
 	}
 	printf("[ok] PSVR2 device opened\n");
 
 	ret = libusb_claim_interface(dev, STATUS_INTERFACE);
 	if (ret < 0) {
 		fprintf(stderr, "claim status interface: %s\n", libusb_error_name(ret));
-		return 1;
+		goto cleanup;
 	}
+	status_claimed = 1;
 	ret = libusb_set_interface_alt_setting(dev, STATUS_INTERFACE, 1);
 	if (ret < 0) {
 		fprintf(stderr, "status alt setting: %s\n", libusb_error_name(ret));
-		return 1;
+		goto cleanup;
 	}
 	printf("[ok] Status interface (7, alt 1) claimed\n");
 
 	ret = libusb_claim_interface(dev, SLAM_INTERFACE);
 	if (ret < 0) {
 		fprintf(stderr, "claim SLAM interface: %s\n", libusb_error_name(ret));
-		return 1;
+		goto cleanup;
 	}
+	slam_claimed = 1;
 	printf("[ok] SLAM interface (3) claimed\n");
 
 	struct pkt_firmware_info fw;
@@ -153,9 +165,12 @@ int main(void)
 		       params[4], params[5], params[6], params[7]);
 		FILE *f = fopen("psvr2_calibration.bin", "wb");
 		if (f != NULL) {
-			fwrite(calib, 1, sizeof(calib), f);
+			if (fwrite(calib, 1, sizeof(calib), f) == sizeof(calib)) {
+				printf("       Saved to psvr2_calibration.bin\n");
+			} else {
+				fprintf(stderr, "Failed to write psvr2_calibration.bin\n");
+			}
 			fclose(f);
-			printf("       Saved to psvr2_calibration.bin\n");
 		}
 	}
 
@@ -171,16 +186,17 @@ int main(void)
 		ret = libusb_interrupt_transfer(dev, STATUS_ENDPOINT, status_buf,
 		                                sizeof(status_buf), &transferred, 500);
 		if (ret == 0 && transferred >= (int)sizeof(struct status_record_hdr)) {
-			struct status_record_hdr *hdr = (struct status_record_hdr *)status_buf;
-			int n_imu = (transferred - (int)sizeof(*hdr)) / (int)sizeof(struct imu_usb_record);
+			struct status_record_hdr hdr;
+			memcpy(&hdr, status_buf, sizeof(hdr));
+			int n_imu = (transferred - (int)sizeof(hdr)) / (int)sizeof(struct imu_usb_record);
 			status_count++;
 			if (status_count % 50 == 1) {
 				printf("STATUS dprx=%u prox=%u btn=%u ipd=%umm imu_samples=%d",
-				       hdr->dprx_status, hdr->prox_sensor_flag,
-				       hdr->function_button, hdr->ipd_dial_mm, n_imu);
+				       hdr.dprx_status, hdr.prox_sensor_flag,
+				       hdr.function_button, hdr.ipd_dial_mm, n_imu);
 				if (n_imu > 0) {
 					struct imu_usb_record imu;
-					memcpy(&imu, status_buf + sizeof(*hdr), sizeof(imu));
+					memcpy(&imu, status_buf + sizeof(hdr), sizeof(imu));
 					printf("  gyro=(%.1f, %.1f, %.1f)°/s accel=(%.2f, %.2f, %.2f)m/s²",
 					       imu.gyro[0] * GYRO_SCALE, imu.gyro[1] * GYRO_SCALE,
 					       imu.gyro[2] * GYRO_SCALE,
@@ -214,10 +230,12 @@ int main(void)
 	} else if (status_count > 0) {
 		printf("=== Status is readable but SLAM is silent (headset may be off-head / no lighting) ===\n");
 	}
+	exit_code = 0;
 
-	libusb_release_interface(dev, SLAM_INTERFACE);
-	libusb_release_interface(dev, STATUS_INTERFACE);
-	libusb_close(dev);
-	libusb_exit(ctx);
-	return 0;
+cleanup:
+	if (slam_claimed) libusb_release_interface(dev, SLAM_INTERFACE);
+	if (status_claimed) libusb_release_interface(dev, STATUS_INTERFACE);
+	if (dev != NULL) libusb_close(dev);
+	if (ctx != NULL) libusb_exit(ctx);
+	return exit_code;
 }

@@ -8,8 +8,7 @@
 import Metal
 
 // All C-core calls that touch the USB device handle (camera start/stop,
-// session restart) are serialized here; the pose/status getters are
-// thread-safe and don't need it
+// session restart) are serialized here so the main/render thread does not block.
 let psvr2ControlQueue = DispatchQueue(label: "psvr2.usb-control")
 
 final class PassthroughSource {
@@ -18,9 +17,21 @@ final class PassthroughSource {
     // BC4: 4 bits per pixel (the composite macro from cpsvr2.h isn't visible in Swift)
     private static let planeBytes = width * height / 2
 
+    private enum State: Equatable {
+        case stopped
+        case starting(UInt64)
+        case running
+    }
+
     private(set) var textureL: MTLTexture?
     private(set) var textureR: MTLTexture?
-    private(set) var active = false
+    private var state: State = .stopped
+    var active: Bool {
+        switch state {
+        case .starting, .running: return true
+        case .stopped: return false
+        }
+    }
     private(set) var gotFrame = false
 
     private static let keyFov = "passthroughFovDeg"
@@ -32,32 +43,35 @@ final class PassthroughSource {
     // Camera field of view: we have no precise lens calibration,
     // tuned by eye with the +/- keys
     var fovDeg: Float = {
-        let v = UserDefaults.standard.object(forKey: keyFov) as? Float ?? 150
-        return max(60, min(220, v))
+        let v = (UserDefaults.standard.object(forKey: keyFov) as? NSNumber)?.floatValue ?? 150
+        return max(60, min(220, v.isFinite ? v : 150))
     }() {
         didSet {
-            fovDeg = max(60, min(220, fovDeg))
+            let clamped = max(60, min(220, fovDeg.isFinite ? fovDeg : 150))
+            if clamped != fovDeg { fovDeg = clamped }
             UserDefaults.standard.set(fovDeg, forKey: Self.keyFov)
         }
     }
 
     var brightness: Float = {
-        let v = UserDefaults.standard.object(forKey: keyBrightness) as? Float ?? 1.6
-        return max(0.6, min(3.0, v))
+        let v = (UserDefaults.standard.object(forKey: keyBrightness) as? NSNumber)?.floatValue ?? 1.6
+        return max(0.6, min(3.0, v.isFinite ? v : 1.6))
     }() {
         didSet {
-            brightness = max(0.6, min(3.0, brightness))
+            let clamped = max(0.6, min(3.0, brightness.isFinite ? brightness : 1.6))
+            if clamped != brightness { brightness = clamped }
             UserDefaults.standard.set(brightness, forKey: Self.keyBrightness)
         }
     }
 
     // Digital zoom in passthrough (1.0x..2.5x) for reading small PC/CLI/VM text
     var zoom: Float = {
-        let v = UserDefaults.standard.object(forKey: keyZoom) as? Float ?? 1.0
-        return max(1.0, min(2.5, v))
+        let v = (UserDefaults.standard.object(forKey: keyZoom) as? NSNumber)?.floatValue ?? 1.0
+        return max(1.0, min(2.5, v.isFinite ? v : 1.0))
     }() {
         didSet {
-            zoom = max(1.0, min(2.5, zoom))
+            let clamped = max(1.0, min(2.5, zoom.isFinite ? zoom : 1.0))
+            if clamped != zoom { zoom = clamped }
             UserDefaults.standard.set(zoom, forKey: Self.keyZoom)
         }
     }
@@ -77,7 +91,7 @@ final class PassthroughSource {
         }
     }
     var source: Source = {
-        if let raw = UserDefaults.standard.object(forKey: keySource) as? Int32,
+        if let raw = (UserDefaults.standard.object(forKey: keySource) as? NSNumber)?.int32Value,
            let s = Source(rawValue: raw) {
             return s
         }
@@ -93,11 +107,12 @@ final class PassthroughSource {
     // interpupillary distance). 0.100 tuned by live viewing; adjusted with
     // the "," and "." keys
     var convergence: Float = {
-        let v = UserDefaults.standard.object(forKey: keyConvergence) as? Float ?? 0.100
-        return max(-0.15, min(0.15, v))
+        let v = (UserDefaults.standard.object(forKey: keyConvergence) as? NSNumber)?.floatValue ?? 0.100
+        return max(-0.15, min(0.15, v.isFinite ? v : 0.100))
     }() {
         didSet {
-            convergence = max(-0.15, min(0.15, convergence))
+            let clamped = max(-0.15, min(0.15, convergence.isFinite ? convergence : 0.100))
+            if clamped != convergence { convergence = clamped }
             UserDefaults.standard.set(convergence, forKey: Self.keyConvergence)
         }
     }
@@ -126,41 +141,22 @@ final class PassthroughSource {
             pixelFormat: .bc4_rUnorm, width: Self.width, height: Self.height,
             mipmapped: false)
         desc.usage = [.shaderRead]
-        desc.storageMode = .managed
+        desc.storageMode = .shared
         textureL = device.makeTexture(descriptor: desc)
         textureR = device.makeTexture(descriptor: desc)
     }
 
     var available: Bool { textureL != nil && textureR != nil }
 
-    // Camera USB calls go through psvr2ControlQueue. Shutdown joins the read
-    // thread (up to a full transfer timeout) plus a control transfer — on the
-    // main thread that is a visible freeze in the headset, so it runs in the
-    // background; start waits for a still-pending shutdown
     private let usbQueue = psvr2ControlQueue
     private var startGen: UInt64 = 0
 
-    func start() -> Bool {
-        guard available else { return false }
-        if active { return true }
-        startGen &+= 1
-        guard usbQueue.sync(execute: { psvr2_camera_start() }) == 0 else {
-            print("[passthrough] cameras failed to start")
-            return false
-        }
-        active = true
-        gotFrame = false
-        print("[passthrough] cameras on")
-        return true
-    }
-
-    // Non-blocking start for momentary hold (Ctrl peek): executes psvr2_camera_start
-    // on usbQueue without stalling the 120 Hz render loop
+    // Non-blocking start: executes psvr2_camera_start on usbQueue without stalling the render loop.
     func startAsync(onFailure: (() -> Void)? = nil) {
-        guard available, !active else { return }
+        guard available, state == .stopped else { return }
         startGen &+= 1
         let gen = startGen
-        active = true
+        state = .starting(gen)
         gotFrame = false
         usbQueue.async { [weak self] in
             let ok = psvr2_camera_start() == 0
@@ -169,26 +165,27 @@ final class PassthroughSource {
                     if ok { psvr2ControlQueue.async { psvr2_camera_stop() } }
                     return
                 }
-                guard self.startGen == gen && self.active else {
-                    // Released before start completed — stop() already queued behind us on usbQueue
+                guard self.state == .starting(gen) else {
+                    // Stopped before start completed — stop() already queued behind us on usbQueue
                     return
                 }
-                if !ok {
-                    self.active = false
-                    self.gotFrame = false
-                    print("[passthrough] cameras failed to start (peek)")
-                    onFailure?()
+                if ok {
+                    self.state = .running
+                    print("[passthrough] cameras on")
                 } else {
-                    print("[passthrough] cameras on (peek)")
+                    self.state = .stopped
+                    self.gotFrame = false
+                    print("[passthrough] cameras failed to start")
+                    onFailure?()
                 }
             }
         }
     }
 
     func stop() {
-        guard active else { return }
+        guard state != .stopped else { return }
         startGen &+= 1
-        active = false
+        state = .stopped
         gotFrame = false
         usbQueue.async { psvr2_camera_stop() }
         print("[passthrough] cameras off")
@@ -200,9 +197,9 @@ final class PassthroughSource {
         usbQueue.sync {}
     }
 
-    // Called every render frame
+    // Called every render frame; only polls C frame buffer once camera startup completed.
     func update() {
-        guard active, let tl = textureL, let tr = textureR else { return }
+        guard case .running = state, let tl = textureL, let tr = textureR else { return }
         var fresh: Int32 = 0
         bufL.withUnsafeMutableBufferPointer { l in
             bufR.withUnsafeMutableBufferPointer { r in
