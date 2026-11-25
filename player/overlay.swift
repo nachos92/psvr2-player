@@ -239,48 +239,48 @@ final class UIOverlay {
         var list: [Button] = [
             Button(rect: CGRect(x: x0, y: 356, width: totalW, height: 64),
                    label: { "" }, action: .timeline),
-            // Row 0: Video Prev / Seek / Video Next
-            Button(rect: rectInRow(0, 0, cols: 6), label: { "⏮ Prev" }, action: .ui(.prevVideo)),
-            Button(rect: rectInRow(1, 0, cols: 6), label: { "−30 s" }, action: .ui(.seekBack30)),
-            Button(rect: rectInRow(2, 0, cols: 6), label: { "−15 s" }, action: .ui(.seekBack)),
-            Button(rect: rectInRow(3, 0, cols: 6), label: { "+15 s" }, action: .ui(.seekFwd)),
-            Button(rect: rectInRow(4, 0, cols: 6), label: { "+30 s" }, action: .ui(.seekFwd30)),
-            Button(rect: rectInRow(5, 0, cols: 6), label: { "⏭ Next" }, action: .ui(.nextVideo)),
-            // Row 1: Play/Pause, Volume, Recenter, Passthrough Cam
-            Button(rect: rectInRow(0, 1, cols: 5), label: { [weak self] in
+            // Row 0: Prev, Play/Pause, Stop, Next
+            Button(rect: rectInRow(0, 0, cols: 4), label: { "⏮ Prev" }, action: .ui(.prevVideo)),
+            Button(rect: rectInRow(1, 0, cols: 4), label: { [weak self] in
                 (self?.renderer?.video?.player.rate ?? 0) == 0 ? "▶ Play" : "❚❚ Pause"
             }, action: .ui(.playPause), style: .primary),
-            Button(rect: rectInRow(1, 1, cols: 5), label: { "Vol −" }, action: .ui(.volDown)),
-            Button(rect: rectInRow(2, 1, cols: 5), label: { "Vol +" }, action: .ui(.volUp)),
-            Button(rect: rectInRow(3, 1, cols: 5), label: { "🎯 Recenter" }, action: .ui(.recenter)),
-            Button(rect: rectInRow(4, 1, cols: 5), label: { "👁 Cam" }, action: .ui(.togglePassthrough), style: .accent),
-            // Row 2: Loop, Bookmarks, Next Marker, Zoom
-            Button(rect: rectInRow(0, 2, cols: 4), label: { [weak self] in
+            Button(rect: rectInRow(2, 0, cols: 4), label: { "⏹ Stop" }, action: .stopVideo, style: .danger),
+            Button(rect: rectInRow(3, 0, cols: 4), label: { "⏭ Next" }, action: .ui(.nextVideo)),
+            // Row 1: Seek, Speed, Volume
+            Button(rect: rectInRow(0, 1, cols: 7), label: { "−30 s" }, action: .ui(.seekBack30)),
+            Button(rect: rectInRow(1, 1, cols: 7), label: { "+30 s" }, action: .ui(.seekFwd30)),
+            Button(rect: rectInRow(2, 1, cols: 7), label: { "−15 s" }, action: .ui(.seekBack)),
+            Button(rect: rectInRow(3, 1, cols: 7), label: { "+15 s" }, action: .ui(.seekFwd)),
+            Button(rect: rectInRow(4, 1, cols: 7), label: { [weak self] in
+                let spd = String(format: "%g×", self?.renderer?.playbackRate ?? 1)
+                return "⚡ \(spd)"
+            }, action: .cycleSpeed),
+            Button(rect: rectInRow(5, 1, cols: 7), label: { "Vol −" }, action: .ui(.volDown)),
+            Button(rect: rectInRow(6, 1, cols: 7), label: { "Vol +" }, action: .ui(.volUp)),
+            // Row 2: Bookmarks, Next Marker, Loop A-B, Recenter
+            Button(rect: rectInRow(0, 2, cols: 4), label: { "🔖 +Mark" }, action: .addBookmark),
+            Button(rect: rectInRow(1, 2, cols: 4), label: { "⏭ Marker" }, action: .nextMarker),
+            Button(rect: rectInRow(2, 2, cols: 4), label: { [weak self] in
                 guard let r = self?.renderer else { return "Loop A-B" }
                 if r.loopA != nil && r.loopB != nil { return "🔁 A↔B" }
                 if r.loopA != nil { return "🔁 Set B" }
                 return "🔁 Loop A-B"
             }, action: .toggleLoop, highlighted: (renderer?.loopA != nil)),
-            Button(rect: rectInRow(1, 2, cols: 4), label: { "🔖 +Mark" }, action: .addBookmark),
-            Button(rect: rectInRow(2, 2, cols: 4), label: { "⏭ Marker" }, action: .nextMarker),
-            Button(rect: rectInRow(3, 2, cols: 4), label: { [weak self] in
+            Button(rect: rectInRow(3, 2, cols: 4), label: { "🎯 Recenter" }, action: .ui(.recenter)),
+            // Row 3: Zoom, Format, Passthrough Cam, Queue/Marks
+            Button(rect: rectInRow(0, 3, cols: 4), label: { [weak self] in
                 let zm = self?.renderer?.config.zoom ?? 1.0
                 return zm > 1.01 ? String(format: "🔍 %.2g×", zm) : "🔍 Zoom"
             }, action: .cycleZoom, highlighted: (renderer?.config.zoom ?? 1.0) > 1.01),
-            // Row 3: Stop, Format, Queue/Marks, Speed
-            Button(rect: rectInRow(0, 3, cols: 4), label: { "⏹ Stop" }, action: .stopVideo, style: .danger),
             Button(rect: rectInRow(1, 3, cols: 4), label: { [weak self] in
                 guard let cfg = self?.renderer?.config else { return "Format…" }
                 return "⚙ \(cfg.projection.shortLabel) · \(cfg.stereo.shortLabel)"
             }, action: .showFormat),
-            Button(rect: rectInRow(2, 3, cols: 4), label: { [weak self] in
+            Button(rect: rectInRow(2, 3, cols: 4), label: { "👁 Cam" }, action: .ui(.togglePassthrough), style: .accent),
+            Button(rect: rectInRow(3, 3, cols: 4), label: { [weak self] in
                 guard let r = self?.renderer else { return "📋 Queue" }
                 return r.playlist.isEmpty ? "📋 Marks" : "📋 Queue (\(r.playlist.count))"
             }, action: .showQueue),
-            Button(rect: rectInRow(3, 3, cols: 4), label: { [weak self] in
-                let spd = String(format: "%g×", self?.renderer?.playbackRate ?? 1)
-                return "⚡ \(spd)"
-            }, action: .cycleSpeed),
         ]
 
         // Direct 1..5 Star Rating + Favorite pills right in the header bar
