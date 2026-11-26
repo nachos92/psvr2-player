@@ -152,11 +152,17 @@ final class VideoMetaCache {
 }
 
 private func storeFileKey(for url: URL) -> String {
-    url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
+    url.isFileURL ? url.resolvingSymlinksInPath().standardizedFileURL.path : url.absoluteString
 }
 
 private func lookupWithLegacyFallback<T>(_ dict: [String: T], url: URL) -> T? {
-    dict[storeFileKey(for: url)] ?? (url.isFileURL ? dict[url.path] : nil)
+    if let val = dict[storeFileKey(for: url)] { return val }
+    if url.isFileURL {
+        let std = url.standardizedFileURL.path
+        if let val = dict[std] { return val }
+        if let val = dict[url.path] { return val }
+    }
+    return nil
 }
 
 // MARK: - Playback position memory
@@ -589,6 +595,7 @@ enum LibraryFeedbackStore {
         (UserDefaults.standard.dictionary(forKey: bookmarksKey) as? [String: [[String: Any]]]) ?? [:]
     private static var updatedCache: [String: Double] =
         (UserDefaults.standard.dictionary(forKey: updatedKey) as? [String: Double]) ?? [:]
+    private static var sessionEditedKeys = Set<String>()
 
     static var allFavorites: [String: Bool] {
         lock.lock(); defer { lock.unlock() }; return favCache
@@ -609,6 +616,13 @@ enum LibraryFeedbackStore {
             .map { ["time": ($0.time * 100).rounded() / 100, "label": $0.label] }
     }
 
+    private static func removeLegacyKeys<T>(from dict: inout [String: T], url: URL, canonicalKey k: String) {
+        guard url.isFileURL else { return }
+        let std = url.standardizedFileURL.path
+        if std != k { dict.removeValue(forKey: std) }
+        if url.path != k { dict.removeValue(forKey: url.path) }
+    }
+
     static func isFavorite(for url: URL) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -619,10 +633,13 @@ enum LibraryFeedbackStore {
         let k = storeFileKey(for: url)
         lock.lock()
         favCache[k] = fav
+        removeLegacyKeys(from: &favCache, url: url, canonicalKey: k)
         let favSnap = favCache
         var updSnap: [String: Double]?
         if fromHeadset {
+            sessionEditedKeys.insert(k)
             updatedCache[k] = Date().timeIntervalSince1970
+            removeLegacyKeys(from: &updatedCache, url: url, canonicalKey: k)
             updSnap = updatedCache
         }
         lock.unlock()
@@ -643,10 +660,13 @@ enum LibraryFeedbackStore {
         let k = storeFileKey(for: url)
         lock.lock()
         ratingCache[k] = max(0, min(5, rating))
+        removeLegacyKeys(from: &ratingCache, url: url, canonicalKey: k)
         let ratingSnap = ratingCache
         var updSnap: [String: Double]?
         if fromHeadset {
+            sessionEditedKeys.insert(k)
             updatedCache[k] = Date().timeIntervalSince1970
+            removeLegacyKeys(from: &updatedCache, url: url, canonicalKey: k)
             updSnap = updatedCache
         }
         lock.unlock()
@@ -674,10 +694,13 @@ enum LibraryFeedbackStore {
         let raw = serializeBookmarks(list)
         lock.lock()
         bookmarkCache[k] = raw
+        removeLegacyKeys(from: &bookmarkCache, url: url, canonicalKey: k)
         let bmSnap = bookmarkCache
         var updSnap: [String: Double]?
         if fromHeadset {
+            sessionEditedKeys.insert(k)
             updatedCache[k] = Date().timeIntervalSince1970
+            removeLegacyKeys(from: &updatedCache, url: url, canonicalKey: k)
             updSnap = updatedCache
         }
         lock.unlock()
@@ -697,22 +720,44 @@ enum LibraryFeedbackStore {
     }
 
     // Seed from VM launch payload only if the headset does not have newer unsynced edits
-    static func seedFromLaunch(url: URL, favorite: Bool?, rating: Int?, bookmarks: [ChapterMarker]) {
+    static func seedFromLaunch(url: URL,
+                               favorite: Bool?,
+                               rating: Int?,
+                               bookmarks: [ChapterMarker],
+                               isExternalLaunch: Bool = true) {
         let k = storeFileKey(for: url)
         lock.lock()
+        let hasHeadsetEdit = sessionEditedKeys.contains(k) || lookupWithLegacyFallback(updatedCache, url: url) != nil
+        if hasHeadsetEdit {
+            // Never clobber an in-headset edit during internal playlist navigation or with an unrated default (0/false).
+            if !isExternalLaunch || sessionEditedKeys.contains(k) {
+                lock.unlock()
+                return
+            }
+        }
         var favSnap: [String: Bool]?
         var ratingSnap: [String: Int]?
         var bmSnap: [String: [[String: Any]]]?
         if let favorite {
-            favCache[k] = favorite
-            favSnap = favCache
+            let existingFav = lookupWithLegacyFallback(favCache, url: url)
+            if !hasHeadsetEdit || favorite || existingFav == nil {
+                favCache[k] = favorite
+                removeLegacyKeys(from: &favCache, url: url, canonicalKey: k)
+                favSnap = favCache
+            }
         }
         if let rating {
-            ratingCache[k] = max(0, min(5, rating))
-            ratingSnap = ratingCache
+            let clamped = max(0, min(5, rating))
+            let existingRating = lookupWithLegacyFallback(ratingCache, url: url) ?? 0
+            if !hasHeadsetEdit || clamped > 0 || existingRating == 0 {
+                ratingCache[k] = clamped
+                removeLegacyKeys(from: &ratingCache, url: url, canonicalKey: k)
+                ratingSnap = ratingCache
+            }
         }
-        if !bookmarks.isEmpty || bookmarkCache[k] == nil {
+        if !bookmarks.isEmpty || (!hasHeadsetEdit && lookupWithLegacyFallback(bookmarkCache, url: url) == nil) {
             bookmarkCache[k] = serializeBookmarks(bookmarks)
+            removeLegacyKeys(from: &bookmarkCache, url: url, canonicalKey: k)
             bmSnap = bookmarkCache
         }
         lock.unlock()

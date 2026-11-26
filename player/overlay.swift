@@ -408,8 +408,11 @@ final class UIOverlay {
             if !pl.isEmpty {
                 let entry = pl[idx]
                 let isCur = idx == (renderer?.playlistIndex ?? -1)
-                let favMark = entry.favorite ? "❤️ " : ""
-                let starMark = entry.rating > 0 ? " ★\(entry.rating)" : ""
+                let liveFav = LibraryFeedbackStore.isFavorite(for: entry.url) || entry.favorite
+                let liveRating = LibraryFeedbackStore.rating(for: entry.url)
+                let effRating = liveRating > 0 ? liveRating : entry.rating
+                let favMark = liveFav ? "❤️ " : ""
+                let starMark = effRating > 0 ? " ★\(effRating)" : ""
                 buttons.append(Button(
                     rect: CGRect(x: x0, y: y, width: w, height: rowH),
                     label: { (isCur ? "▶ " : "") + favMark + String(entry.title.prefix(44)) + starMark },

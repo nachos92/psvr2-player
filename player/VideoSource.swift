@@ -309,10 +309,8 @@ final class VideoSource {
         let t = player.currentTime().seconds
         let d = item.duration.seconds
         WatchedStore.setDuration(d, for: url)
-        guard t.isFinite, d > 60 else { return } // don't remember short clips
-        if t > 15 && t < d - 30 {
-            ResumeStore.set(t, for: url)
-        } else if t >= d - 30 {
+        guard t.isFinite, d > 60 else { return }
+        if t >= d - 30 {
             WatchedStore.setWatched(true, for: url)
             ResumeStore.set(nil, for: url)
         }

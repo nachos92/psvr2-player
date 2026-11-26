@@ -1010,7 +1010,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             url: effectiveURL,
             favorite: bridgeOverride?.favorite ?? overrideEntry?.favorite,
             rating: bridgeOverride?.rating ?? overrideEntry?.rating,
-            bookmarks: seededBookmarks)
+            bookmarks: seededBookmarks,
+            isExternalLaunch: bridgeOverride != nil)
         renderer.bookmarks = LibraryFeedbackStore.bookmarks(for: effectiveURL)
 
         // Track metadata arrives later and fills in what the name left open
@@ -1025,21 +1026,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 + "\(renderer.config.stereo.label)")
         }
 
-        var resumeTarget: Double? = ResumeStore.position(for: effectiveURL)
-        if bridgeOverride?.resetResume == true {
-            ResumeStore.set(nil, for: effectiveURL)
-            resumeTarget = nil
-        } else if let overrideResume = bridgeOverride?.resumeSeconds {
-            resumeTarget = overrideResume
-        }
+        // Always start playback from the beginning (0:00) instead of resuming from the previous position.
+        ResumeStore.set(nil, for: effectiveURL)
         var bannerSubtitle: String?
-        if let resume = resumeTarget, resume.isFinite, resume > 15 {
-            vs.player.seek(to: CMTime(seconds: resume, preferredTimescale: 600),
-                           toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
-            let ts = FormatHelpers.formatDuration(resume)
-            bannerSubtitle = "Resumed from \(ts)"
-            print("[player] resuming from \(ts)")
-        } else if !effectiveURL.isFileURL {
+        if !effectiveURL.isFileURL {
             bannerSubtitle = "🌐 Streaming"
         }
 

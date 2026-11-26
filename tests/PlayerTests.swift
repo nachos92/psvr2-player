@@ -159,6 +159,18 @@ struct TestRunner {
         try Data("fixed longer file".utf8).write(to: badClip)
         check(UnplayableStore.reasonIfMarkedUnplayable(for: badClip) == nil, "modified file size auto-invalidates unplayable mark")
 
+        // 7. LibraryFeedbackStore: in-headset rating must not be overwritten by stale playlist/launch seed (0)
+        let ratedClip = tmpDir.appendingPathComponent("rated_vr.mp4")
+        try Data("video".utf8).write(to: ratedClip)
+        LibraryFeedbackStore.setRating(4, for: ratedClip, fromHeadset: true)
+        check(LibraryFeedbackStore.rating(for: ratedClip) == 4, "headset rating saved as 4")
+        LibraryFeedbackStore.seedFromLaunch(
+            url: ratedClip, favorite: false, rating: 0, bookmarks: [], isExternalLaunch: false)
+        check(LibraryFeedbackStore.rating(for: ratedClip) == 4, "internal playlist navigation must not reset headset rating to 0")
+        LibraryFeedbackStore.seedFromLaunch(
+            url: ratedClip, favorite: false, rating: 0, bookmarks: [], isExternalLaunch: true)
+        check(LibraryFeedbackStore.rating(for: ratedClip) == 4, "external launch with stale 0 rating must not clobber session headset rating")
+
         print("Swift unit tests passed!")
     }
 }

@@ -530,8 +530,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard t.isFinite else { return }
         let lbl = "Bookmark \(FormatHelpers.formatDuration(t))"
         bookmarks = LibraryFeedbackStore.addBookmark(at: t, label: lbl, for: v.url)
+        let key = PlayerBridgeSync.canonicalKey(for: v.url)
+        for i in playlist.indices where PlayerBridgeSync.canonicalKey(for: playlist[i].url) == key {
+            playlist[i].bookmarks = bookmarks
+        }
         overlay?.showOSD("🔖 \(lbl)")
         overlay?.redrawSoon()
+        onStateSyncNeeded?()
     }
 
     func jumpToMarker(forward: Bool) {
@@ -577,6 +582,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let url = video?.url else { return }
         let next = !LibraryFeedbackStore.isFavorite(for: url)
         LibraryFeedbackStore.setFavorite(next, for: url, fromHeadset: true)
+        let key = PlayerBridgeSync.canonicalKey(for: url)
+        for i in playlist.indices where PlayerBridgeSync.canonicalKey(for: playlist[i].url) == key {
+            playlist[i].favorite = next
+        }
         overlay?.showOSD(next ? "❤️ Added to Favorites" : "🤍 Removed from Favorites")
         overlay?.refreshControls()
         onStateSyncNeeded?()
@@ -587,6 +596,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         let cur = LibraryFeedbackStore.rating(for: url)
         let next = cur == stars ? 0 : max(0, min(5, stars))
         LibraryFeedbackStore.setRating(next, for: url, fromHeadset: true)
+        let key = PlayerBridgeSync.canonicalKey(for: url)
+        for i in playlist.indices where PlayerBridgeSync.canonicalKey(for: playlist[i].url) == key {
+            playlist[i].rating = next
+        }
         let starsStr = next > 0 ? String(repeating: "★", count: next) : "Cleared"
         overlay?.showOSD("Rating: \(starsStr)")
         overlay?.refreshControls()
