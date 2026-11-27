@@ -337,7 +337,8 @@ fragment float4 fs_main(VSOut in [[stage_in]],
                 float4 uiC = ui.sample(smp, tuv);
 
                 // Virtual cursor: white dot with a dark outline
-                float2 dvec = (tuv - uni.p2.zw) * float2(2.0, 1.0); // panel aspect 2:1
+                float panelAspect = ph.x / max(1e-4, ph.y);
+                float2 dvec = (tuv - uni.p2.zw) * float2(panelAspect, 1.0);
                 float dcur = length(dvec);
                 if (dcur < 0.014) {
                     uiC = float4(1.0, 1.0, 1.0, 1.0);

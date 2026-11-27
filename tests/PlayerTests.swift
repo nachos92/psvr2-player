@@ -171,6 +171,56 @@ struct TestRunner {
             url: ratedClip, favorite: false, rating: 0, bookmarks: [], isExternalLaunch: true)
         check(LibraryFeedbackStore.rating(for: ratedClip) == 4, "external launch with stale 0 rating must not clobber session headset rating")
 
+        // 8. Catalog tags & multi-tag selection per video + bridge sync
+        let taggedClip = tmpDir.appendingPathComponent("tagged_vr.mp4")
+        try Data("video-tags".utf8).write(to: taggedClip)
+        LibraryFeedbackStore.setCatalogTags(["POV", "180", "Outdoor", "pov", "  Studio  ", ""])
+        check(LibraryFeedbackStore.catalogTags == ["POV", "180", "Outdoor", "Studio"],
+              "catalogTags normalized, trimmed, and case-insensitively deduplicated")
+
+        LibraryFeedbackStore.seedFromLaunch(
+            url: taggedClip, favorite: nil, rating: nil, bookmarks: [], tags: ["Outdoor", "RareTag"], isExternalLaunch: true)
+        check(LibraryFeedbackStore.tags(for: taggedClip) == ["Outdoor", "RareTag"], "initial tags seeded from launch")
+        let avail = LibraryFeedbackStore.availableCatalogTags(for: taggedClip)
+        check(avail == ["POV", "180", "Outdoor", "Studio", "RareTag"],
+              "availableCatalogTags keeps catalog order and appends active video-only tags")
+
+        let t1 = LibraryFeedbackStore.toggleTag("POV", for: taggedClip)
+        check(t1.selected && t1.tags == ["Outdoor", "RareTag", "POV"], "multi-select adds second tag")
+        let t2 = LibraryFeedbackStore.toggleTag("outdoor", for: taggedClip)
+        check(!t2.selected && t2.tags == ["RareTag", "POV"], "case-insensitive toggle removes existing tag")
+
+        // Stale internal/external empty seed in same session must not clobber headset edits
+        LibraryFeedbackStore.seedFromLaunch(
+            url: taggedClip, favorite: nil, rating: nil, bookmarks: [], tags: [], isExternalLaunch: true)
+        check(LibraryFeedbackStore.tags(for: taggedClip) == ["RareTag", "POV"],
+              "session headset tag edits protected from stale launch seed")
+
+        // Clearing all tags retains explicit empty array [] under canonical key for state.json sync
+        _ = LibraryFeedbackStore.toggleTag("RareTag", for: taggedClip)
+        _ = LibraryFeedbackStore.toggleTag("POV", for: taggedClip)
+        let canonTaggedKey = PlayerBridgeSync.canonicalKey(for: taggedClip)
+        check(LibraryFeedbackStore.allTags[canonTaggedKey] == [],
+              "clearing all tags retains explicit empty array in allTags for DB sync")
+
+        // Bridge launch parsing of catalog_tags & per-video tags
+        let tagLaunchPayload = """
+        {
+          "launch_id": "id-tags",
+          "stream_url": "https://example.com/tagged.mp4",
+          "tags": ["VR180", "Cinema"],
+          "catalog_tags": ["VR180", "SciFi", "Nature"],
+          "playlist": [
+            {"stream_url": "https://example.com/tagged.mp4", "title": "Tagged", "tags": ["VR180", "Cinema"]}
+          ]
+        }
+        """
+        try Data(tagLaunchPayload.utf8).write(to: goodLaunch)
+        let parsedTagsLaunch = PlayerBridgeSync.pollPendingLaunch()
+        check(parsedTagsLaunch?.tags == ["VR180", "Cinema"], "vm_launch.json top-level tags parsed")
+        check(parsedTagsLaunch?.catalogTags == ["VR180", "SciFi", "Nature"], "vm_launch.json catalog_tags parsed")
+        check(parsedTagsLaunch?.playlist.first?.tags == ["VR180", "Cinema"], "playlist entry tags parsed")
+
         print("Swift unit tests passed!")
     }
 }

@@ -134,9 +134,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         return 0.0
     }
 
-    // UI panel in tan space: center and half-sizes (2:1 aspect like the texture)
+    // UI panel in tan space: center and half-sizes (3:1 aspect matching 1536x512 texture;
+    // central 1024x512 panel keeps exact ±0.50 x ±0.25 size, flanked by two 256-pt tag columns)
     let panelCenter = SIMD2<Float>(0, -0.05)
-    let panelHalf = SIMD2<Float>(0.5, 0.25)
+    let panelHalf = SIMD2<Float>(0.75, 0.25)
     private var panelAnchor = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
 
     // Panel scanout: 2040/2200 of the frame's rows per refresh period (from Monado).
@@ -602,6 +603,29 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let starsStr = next > 0 ? String(repeating: "★", count: next) : "Cleared"
         overlay?.showOSD("Rating: \(starsStr)")
+        overlay?.refreshControls()
+        onStateSyncNeeded?()
+    }
+
+    func toggleTag(_ tag: String) {
+        guard let url = video?.url else { return }
+        let outcome = LibraryFeedbackStore.toggleTag(tag, for: url)
+        let key = PlayerBridgeSync.canonicalKey(for: url)
+        for i in playlist.indices where PlayerBridgeSync.canonicalKey(for: playlist[i].url) == key {
+            playlist[i].tags = outcome.tags
+        }
+        overlay?.refreshControls()
+        onStateSyncNeeded?()
+    }
+
+    func setTags(_ tags: [String], fromHeadset: Bool = true) {
+        guard let url = video?.url else { return }
+        LibraryFeedbackStore.setTags(tags, for: url, fromHeadset: fromHeadset)
+        let updated = LibraryFeedbackStore.tags(for: url)
+        let key = PlayerBridgeSync.canonicalKey(for: url)
+        for i in playlist.indices where PlayerBridgeSync.canonicalKey(for: playlist[i].url) == key {
+            playlist[i].tags = updated
+        }
         overlay?.refreshControls()
         onStateSyncNeeded?()
     }

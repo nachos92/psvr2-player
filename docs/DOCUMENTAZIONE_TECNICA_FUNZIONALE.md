@@ -55,9 +55,10 @@ Il comportamento di default è la modalità **PS5** (commutabile in **Classic** 
 
 #### Pannello Flottante In-Headset (`UIOverlay`)
 Muovendo il mouse/trackpad mentre l'app è attiva compare il pannello flottante ancorato allo sguardo al momento dell'apertura (il cursore di sistema viene catturato e proiettato nello spazio del pannello; dopo 3 secondi di inattività il pannello si chiude automaticamente e rilascia il cursore):
-- **Controlli principali**: Play/Pause, seek relativo, timeline interattiva con anteprima temporale al passaggio del cursore, volume, cambio target audio (`headset` ↔ `mac`), ricentramento, passthrough, stop ritorno al file picker.
+- **Controlli principali**: Play/Pause, seek relativo, timeline interattiva con anteprima temporale al passaggio del cursore, volume, cambio target audio (`headset` ↔ `mac`), ricentramento, passthrough, valutazione 1–5 stelle, preferiti e stop con ritorno al file picker.
+- **Colonne Laterali Tag Catalogo**: ai lati del pannello centrale (senza ridurne la larghezza di `1024 pt` / `±0.50` tan space, grazie al canvas esteso `1536×512` con `panelHalf = (0.75, 0.25)`) compaiono due colonne con i tag più frequenti del catalogo (`catalog_tags`), con selezione multipla immediata (toggle attivo/inattivo e paginazione/scroll se >14 tag) salvata per il video in riproduzione.
 - **Sottomenu Formato (`Format`)**: selezione esplicita di Proiezione (`360`, `180`, `Fisheye`, `Cinema 2D`, `Wall`), Layout Stereo (`Mono`, `SBS`, `TB`), Vertical Flip, Fisheye FOV, velocità di riproduzione, profondità stereo (`stereo_depth`), zoom digitale, pitch da letto (`pitch_deg`), audio spaziale.
-- **Sottomenu Coda & Libreria (`Queue`)**: navigazione playlist, next/random, auto-next, capitoli/bookmark, preferiti (`favorite`) e valutazione (`rating` 0–5 stelle).
+- **Sottomenu Coda & Libreria (`Queue`)**: navigazione playlist, next/random, auto-next, capitoli/bookmark, preferiti (`favorite`), valutazione (`rating` 0–5 stelle) e colonne laterali tag.
 
 #### Scorciatoie da Tastiera (macOS) & Debug
 - `Space`: Play / Pausa
@@ -154,19 +155,19 @@ Directory di scambio: `$PSVR2_BRIDGE_DIR` oppure `~/Library/Application Support/
    - Identificativi/sorgente: `launch_id`, `target_file`, `raw_file`, `stream_url`, `title`.
    - Playback/Audio: `audio_target` (`"headset"` | `"mac"`), `peek_opacity` (`0.20..1.0`), `resume_seconds`, `reset_resume`.
    - Formato (`vr_format`): `projection` (`0=360, 1=180, 2=fisheye, 3=cinema2d, 4=wall`), `stereo` (`0=mono, 1=sbs, 2=tb`), `fov`, `flip` (`-1`/`1`), `depth`, `zoom`, `pitch_deg`, `spatial_audio`.
-   - Metadati & Playlist: `chapters` / `bookmarks` (`[{time, label}]`), `favorite`, `rating` (`0..5`), `auto_next`, `playlist` (`[{path|stream_url, title, vr_format, chapters, bookmarks, favorite, rating}]`).
+   - Metadati & Playlist: `chapters` / `bookmarks` (`[{time, label}]`), `favorite`, `rating` (`0..5`), `tags` (`[String]`), `catalog_tags` (`[String]`, tag più frequenti ordinati per frequenza decrescente), `auto_next`, `playlist` (`[{path|stream_url, title, vr_format, chapters, bookmarks, favorite, rating, tags}]`).
    - Gestione stale: se `vm_launch.json` non corrisponde al file aperto manualmente da CLI/Finder, viene rimosso preservando al più `audio_target`.
 
 2. **`vm_command.json` (Paparazzi Python → `PSVR2Player`)**
    Comandi remoti live validati (`VALID_REMOTE_ACTIONS` in `psvr2_bridge.py`):
    - Payload: `{"cmd_id": "<uuid>", "action": "<azione>", "value": <opzionale>}`.
-   - Azioni supportate: `play_pause`, `seek_rel`, `next`, `prev`, `recenter`, `full_recenter`, `toggle_passthrough`, `exit_passthrough`, `set_audio_target`, `set_peek_opacity`, `toggle_fn_mode`, `stop`.
+   - Azioni supportate: `play_pause`, `seek_rel`, `next`, `prev`, `recenter`, `full_recenter`, `toggle_passthrough`, `exit_passthrough`, `set_audio_target`, `set_peek_opacity`, `toggle_fn_mode`, `set_catalog_tags`, `set_tags`, `stop` (oltre al file opzionale `catalog_tags.json`).
 
 3. **`state.json` (`PSVR2Player` → Paparazzi Python)**
    Esportato da `PlayerBridgeSync.syncState(nowPlaying:)` su coda seriale `local.psvr2player.bridge`:
    - Preferenze attive: `audio_target`, `fn_mode` (`"ps5"` | `"classic"`), `peek_opacity`.
-   - Stato corrente: `now_playing` (file attivo, posizione, durata, pausa, passthrough, formato), `updated_at`.
-   - Mappe per-file: `resume_positions`, `watched`, `durations`, `formats`, `favorites`, `ratings`, `bookmarks`, `feedback_updated_at` (usato da `psvr2_bridge.py` per fondere in modo deterministico gli aggiornamenti tra visore e UI web/DB).
+   - Stato corrente: `now_playing` (file attivo, posizione, durata, pausa, passthrough, formato, `tags`), `updated_at`.
+   - Mappe per-file: `resume_positions`, `watched`, `durations`, `formats`, `favorites`, `ratings`, `bookmarks`, `tags` (`{percorso_canonico: [tag, ...]}`), `feedback_updated_at` (usato da `psvr2_bridge.py` per fondere in modo deterministico gli aggiornamenti tra visore e UI web/DB).
 
 ---
 

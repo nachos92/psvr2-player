@@ -573,6 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             np["file"] = v.url.isFileURL ? v.url.path : v.url.absoluteString
             np["title"] = r.currentTitle ?? v.url.lastPathComponent
             np["paused"] = v.player.rate == 0
+            np["tags"] = LibraryFeedbackStore.tags(for: v.url)
             let pos = v.player.currentTime().seconds
             if pos.isFinite {
                 np["position"] = (pos * 10).rounded() / 10
@@ -603,6 +604,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func checkBridgeCommands() {
+        if let updatedCatalogTags = PlayerBridgeSync.pollPendingCatalogTags() {
+            LibraryFeedbackStore.setCatalogTags(updatedCatalogTags)
+            renderer?.overlay?.refreshControls()
+        }
         guard let cmd = PlayerBridgeSync.pollPendingCommand(),
               let r = renderer else { return }
         print("[bridge] received live command: \(cmd.action)")
@@ -681,6 +686,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             r.stopVideo()
             activatePlayerForHeadset()
+        case "set_catalog_tags":
+            if let tags = PlayerBridgeSync.parseTagArray(cmd.value) {
+                LibraryFeedbackStore.setCatalogTags(tags)
+                r.overlay?.refreshControls()
+            }
+        case "set_tags":
+            if let tags = PlayerBridgeSync.parseTagArray(cmd.value) {
+                r.setTags(tags, fromHeadset: false)
+            }
         default:
             break
         }
@@ -785,6 +799,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let peekPref = bridgeOverride?.peekOpacity {
             PeekOpacityStore.current = peekPref
+        }
+        if let catalogTags = bridgeOverride?.catalogTags {
+            LibraryFeedbackStore.setCatalogTags(catalogTags)
+        } else if let fileCatalogTags = PlayerBridgeSync.pollPendingCatalogTags() {
+            LibraryFeedbackStore.setCatalogTags(fileCatalogTags)
         }
 
         let effectiveKey = PlayerBridgeSync.canonicalKey(for: effectiveURL)
@@ -1011,6 +1030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             favorite: bridgeOverride?.favorite ?? overrideEntry?.favorite,
             rating: bridgeOverride?.rating ?? overrideEntry?.rating,
             bookmarks: seededBookmarks,
+            tags: bridgeOverride?.tags ?? overrideEntry?.tags,
             isExternalLaunch: bridgeOverride != nil)
         renderer.bookmarks = LibraryFeedbackStore.bookmarks(for: effectiveURL)
 

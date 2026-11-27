@@ -576,14 +576,17 @@ struct PlaylistEntry {
     var bookmarks: [ChapterMarker] = []
     var favorite: Bool = false
     var rating: Int = 0
+    var tags: [String] = []
 }
 
-// MARK: - In-headset favorites, ratings & bookmarks memory
+// MARK: - In-headset favorites, ratings, tags & bookmarks memory
 
 enum LibraryFeedbackStore {
     private static let favKey = "libraryFavorites"
     private static let ratingKey = "libraryRatings"
     private static let bookmarksKey = "libraryBookmarks"
+    private static let tagsKey = "libraryTags"
+    private static let catalogTagsKey = "libraryCatalogTags"
     private static let updatedKey = "libraryFeedbackUpdatedAt"
     private static let lock = NSLock()
 
@@ -593,6 +596,10 @@ enum LibraryFeedbackStore {
         (UserDefaults.standard.dictionary(forKey: ratingKey) as? [String: Int]) ?? [:]
     private static var bookmarkCache: [String: [[String: Any]]] =
         (UserDefaults.standard.dictionary(forKey: bookmarksKey) as? [String: [[String: Any]]]) ?? [:]
+    private static var tagsCache: [String: [String]] =
+        (UserDefaults.standard.dictionary(forKey: tagsKey) as? [String: [String]]) ?? [:]
+    private static var catalogTagsCache: [String] =
+        UserDefaults.standard.stringArray(forKey: catalogTagsKey) ?? []
     private static var updatedCache: [String: Double] =
         (UserDefaults.standard.dictionary(forKey: updatedKey) as? [String: Double]) ?? [:]
     private static var sessionEditedKeys = Set<String>()
@@ -606,8 +613,138 @@ enum LibraryFeedbackStore {
     static var allBookmarks: [String: [[String: Any]]] {
         lock.lock(); defer { lock.unlock() }; return bookmarkCache
     }
+    static var allTags: [String: [String]] {
+        lock.lock(); defer { lock.unlock() }; return tagsCache
+    }
+    static var catalogTags: [String] {
+        lock.lock(); defer { lock.unlock() }; return catalogTagsCache
+    }
     static var allUpdatedAt: [String: Double] {
         lock.lock(); defer { lock.unlock() }; return updatedCache
+    }
+
+    static func normalizeTags(_ raw: [String]) -> [String] {
+        var result: [String] = []
+        for item in raw {
+            let trimmed = String(item.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+            guard !trimmed.isEmpty else { continue }
+            if !result.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    static func setCatalogTags(_ raw: [String]) {
+        let normalized = normalizeTags(raw)
+        lock.lock()
+        guard catalogTagsCache != normalized else {
+            lock.unlock()
+            return
+        }
+        catalogTagsCache = normalized
+        lock.unlock()
+        UserDefaults.standard.set(normalized, forKey: catalogTagsKey)
+    }
+
+    static func tags(for url: URL) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lookupWithLegacyFallback(tagsCache, url: url) ?? []
+    }
+
+    static func hasTag(_ tag: String, for url: URL) -> Bool {
+        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        return tags(for: url).contains { $0.caseInsensitiveCompare(clean) == .orderedSame }
+    }
+
+    static func setTags(_ raw: [String], for url: URL, fromHeadset: Bool = true) {
+        let k = storeFileKey(for: url)
+        let normalized = normalizeTags(raw)
+        lock.lock()
+        // Keep empty array [] under key k so state.json explicitly conveys tag clearing to the catalog DB
+        tagsCache[k] = normalized
+        removeLegacyKeys(from: &tagsCache, url: url, canonicalKey: k)
+        let tagsSnap = tagsCache
+        var updSnap: [String: Double]?
+        if fromHeadset {
+            sessionEditedKeys.insert(k)
+            updatedCache[k] = Date().timeIntervalSince1970
+            removeLegacyKeys(from: &updatedCache, url: url, canonicalKey: k)
+            updSnap = updatedCache
+        }
+        lock.unlock()
+        UserDefaults.standard.set(tagsSnap, forKey: tagsKey)
+        if let updSnap {
+            UserDefaults.standard.set(updSnap, forKey: updatedKey)
+            PlayerBridgeSync.syncState()
+        }
+    }
+
+    @discardableResult
+    static func toggleTag(_ tag: String, for url: URL) -> (selected: Bool, tags: [String]) {
+        let clean = String(tag.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        guard !clean.isEmpty else { return (false, tags(for: url)) }
+        var current = tags(for: url)
+        let selected: Bool
+        if let idx = current.firstIndex(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            current.remove(at: idx)
+            selected = false
+        } else {
+            current.append(clean)
+            selected = true
+        }
+        setTags(current, for: url, fromHeadset: true)
+        return (selected, tags(for: url))
+    }
+
+    // Ordered tag candidates for the side columns: catalog's most-frequent tags first
+    // (or frequency-derived fallback from playlist/local history), followed by any extra
+    // tags already assigned to the active video so they remain visible and deselectable.
+    static func availableCatalogTags(for url: URL?, playlist: [PlaylistEntry] = []) -> [String] {
+        var ordered = catalogTags
+        if ordered.isEmpty {
+            var counts: [String: (canonical: String, count: Int)] = [:]
+            for entry in playlist {
+                for t in entry.tags {
+                    let clean = String(t.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+                    guard !clean.isEmpty else { continue }
+                    let lower = clean.lowercased()
+                    if let cur = counts[lower] {
+                        counts[lower] = (cur.canonical, cur.count + 1)
+                    } else {
+                        counts[lower] = (clean, 1)
+                    }
+                }
+            }
+            for (_, list) in allTags {
+                for t in list {
+                    let clean = String(t.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+                    guard !clean.isEmpty else { continue }
+                    let lower = clean.lowercased()
+                    if let cur = counts[lower] {
+                        counts[lower] = (cur.canonical, cur.count + 1)
+                    } else {
+                        counts[lower] = (clean, 1)
+                    }
+                }
+            }
+            ordered = counts.values
+                .sorted {
+                    if $0.count != $1.count { return $0.count > $1.count }
+                    return $0.canonical.localizedCaseInsensitiveCompare($1.canonical) == .orderedAscending
+                }
+                .map(\.canonical)
+        }
+        if let url {
+            for active in tags(for: url) {
+                if !ordered.contains(where: { $0.caseInsensitiveCompare(active) == .orderedSame }) {
+                    ordered.append(active)
+                }
+            }
+        }
+        return ordered
     }
 
     private static func serializeBookmarks(_ list: [ChapterMarker]) -> [[String: Any]] {
@@ -724,6 +861,7 @@ enum LibraryFeedbackStore {
                                favorite: Bool?,
                                rating: Int?,
                                bookmarks: [ChapterMarker],
+                               tags: [String]? = nil,
                                isExternalLaunch: Bool = true) {
         let k = storeFileKey(for: url)
         lock.lock()
@@ -738,6 +876,7 @@ enum LibraryFeedbackStore {
         var favSnap: [String: Bool]?
         var ratingSnap: [String: Int]?
         var bmSnap: [String: [[String: Any]]]?
+        var tagsSnap: [String: [String]]?
         if let favorite {
             let existingFav = lookupWithLegacyFallback(favCache, url: url)
             if !hasHeadsetEdit || favorite || existingFav == nil {
@@ -760,10 +899,20 @@ enum LibraryFeedbackStore {
             removeLegacyKeys(from: &bookmarkCache, url: url, canonicalKey: k)
             bmSnap = bookmarkCache
         }
+        if let tags {
+            let normalized = normalizeTags(tags)
+            let existingTags = lookupWithLegacyFallback(tagsCache, url: url)
+            if !hasHeadsetEdit || !normalized.isEmpty || existingTags == nil {
+                tagsCache[k] = normalized
+                removeLegacyKeys(from: &tagsCache, url: url, canonicalKey: k)
+                tagsSnap = tagsCache
+            }
+        }
         lock.unlock()
         if let favSnap { UserDefaults.standard.set(favSnap, forKey: favKey) }
         if let ratingSnap { UserDefaults.standard.set(ratingSnap, forKey: ratingKey) }
         if let bmSnap { UserDefaults.standard.set(bmSnap, forKey: bookmarksKey) }
+        if let tagsSnap { UserDefaults.standard.set(tagsSnap, forKey: tagsKey) }
     }
 }
 
@@ -793,6 +942,8 @@ enum PlayerBridgeSync {
         var bookmarks: [ChapterMarker] = []
         var favorite: Bool?
         var rating: Int?
+        var tags: [String]?
+        var catalogTags: [String]?
         var playlist: [PlaylistEntry] = []
         var autoNext: Bool = false
 
@@ -852,6 +1003,7 @@ enum PlayerBridgeSync {
             "favorites": LibraryFeedbackStore.allFavorites,
             "ratings": LibraryFeedbackStore.allRatings,
             "bookmarks": LibraryFeedbackStore.allBookmarks,
+            "tags": LibraryFeedbackStore.allTags,
             "feedback_updated_at": LibraryFeedbackStore.allUpdatedAt,
             "updated_at": Date().timeIntervalSince1970,
         ]
@@ -943,6 +1095,20 @@ enum PlayerBridgeSync {
         return (proj, stereo, fov, flip, depth, zoom, pitchDeg, spatial)
     }
 
+    static func parseTagArray(_ raw: Any?) -> [String]? {
+        guard let arr = raw as? [Any] else { return nil }
+        var extracted: [String] = []
+        for item in arr {
+            if let s = item as? String {
+                extracted.append(s)
+            } else if let dict = item as? [String: Any],
+                      let s = (dict["name"] as? String) ?? (dict["tag"] as? String) {
+                extracted.append(s)
+            }
+        }
+        return LibraryFeedbackStore.normalizeTags(extracted)
+    }
+
     private static func parseOverride(from raw: [String: Any]) -> LaunchOverride {
         var ov = LaunchOverride()
         ov.launchID = raw["launch_id"] as? String
@@ -991,6 +1157,8 @@ enum PlayerBridgeSync {
         if let rating = raw["rating"] as? Int {
             ov.rating = max(0, min(5, rating))
         }
+        ov.tags = parseTagArray(raw["tags"])
+        ov.catalogTags = parseTagArray(raw["catalog_tags"])
         ov.autoNext = (raw["auto_next"] as? Bool) ?? false
 
         if let pl = raw["playlist"] as? [[String: Any]] {
@@ -1021,6 +1189,7 @@ enum PlayerBridgeSync {
                 pe.bookmarks = parseMarkers(entry["bookmarks"], isBookmark: true)
                 pe.favorite = (entry["favorite"] as? Bool) ?? false
                 pe.rating = max(0, min(5, (entry["rating"] as? Int) ?? 0))
+                pe.tags = parseTagArray(entry["tags"]) ?? []
                 return pe
             }
         }
@@ -1103,5 +1272,23 @@ enum PlayerBridgeSync {
             action: action,
             value: raw["value"]
         )
+    }
+
+    // Consumes an optional standalone catalog_tags.json update dropped into the bridge directory
+    static func pollPendingCatalogTags() -> [String]? {
+        let srcURL = bridgeDirectory.appendingPathComponent("catalog_tags.json")
+        let claimedURL = bridgeDirectory.appendingPathComponent("catalog_tags.json.\(UUID().uuidString).claimed")
+        do {
+            try FileManager.default.moveItem(at: srcURL, to: claimedURL)
+        } catch {
+            return nil
+        }
+        defer { try? FileManager.default.removeItem(at: claimedURL) }
+        guard let data = try? Data(contentsOf: claimedURL),
+              let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        if let dict = json as? [String: Any] {
+            return parseTagArray(dict["catalog_tags"] ?? dict["tags"])
+        }
+        return parseTagArray(json)
     }
 }

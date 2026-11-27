@@ -804,10 +804,12 @@ final class RemoteControlWindow {
 
             let stars = LibraryFeedbackStore.rating(for: v.url)
             let isFav = LibraryFeedbackStore.isFavorite(for: v.url)
+            let tagCount = LibraryFeedbackStore.tags(for: v.url).count
             let starDisp = stars > 0
                 ? String(repeating: "★", count: stars) + String(repeating: "☆", count: 5 - stars)
                 : "☆☆☆☆☆"
-            set("heroRating", "\(starDisp)  \(isFav ? "❤️" : "🤍")")
+            let tagBadge = tagCount > 0 ? "  🏷 \(tagCount)" : ""
+            set("heroRating", "\(starDisp)  \(isFav ? "❤️" : "🤍")\(tagBadge)")
 
             for btn in remoteStarButtons {
                 let s = btn.tag

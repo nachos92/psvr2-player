@@ -24,11 +24,21 @@ enum UIAction {
 }
 
 final class UIOverlay {
-    static let texW = 1024
+    static let centerW = 1024
+    static let sideWingW = 256
+    static let texW = centerW + 2 * sideWingW // 1536 (central 1024 untouched + two 256-pt side wings)
     static let texH = 512
     static let texScale = 2
     static let pixelW = texW * texScale
     static let pixelH = texH * texScale
+    static let centerX = Double(sideWingW)
+    private static let wingCardW = 242.0
+    private static let leftWingRect = CGRect(x: 4, y: 4, width: wingCardW, height: Double(texH) - 8)
+    private static let rightWingRect = CGRect(x: Double(texW) - 4 - wingCardW, y: 4, width: wingCardW, height: Double(texH) - 8)
+    private static let singlePageMaxTags = 14
+    private static let paginatedTagsPerPage = 12
+    private static let mouseDivisorY = 450.0
+    private static let mouseDivisorX = mouseDivisorY * Double(texW) / Double(texH)
 
     // Margin around the panel reachable by the cursor (shared with ShaderTypes.h)
     static let marginU = Double(PSVR2_UI_MARGIN_U)
@@ -37,7 +47,7 @@ final class UIOverlay {
     private enum PanelMode { case controls, picker, format, queue }
 
     private enum ButtonStyle {
-        case normal, primary, accent, danger, star(Int), favorite
+        case normal, primary, accent, danger, star(Int), favorite, tag(Bool)
     }
 
     struct VideoBannerInfo {
@@ -64,9 +74,10 @@ final class UIOverlay {
         // Comfort & NSFW controls
         case toggleLoop, addBookmark, nextMarker, toggleFavorite
         case depthDown, depthUp, cycleZoom, cycleBedPitch, toggleSpatial, cycleSharpness
-        // Queue / Library / Rating panel
+        // Queue / Library / Rating / Tags panel
         case showQueue, queueDone, queueUp, queueDown, queueNext, queueRandom, toggleAutoNext
         case setRating(Int), queueSelectPlaylist(Int), queueSelectMarker(Int)
+        case toggleTag(String), tagsPrevPage, tagsNextPage
     }
 
     private struct Button {
@@ -109,9 +120,14 @@ final class UIOverlay {
     private var pickerEntries: [PickerEntry] = []
     private var pickerScroll = 0
     private var queueScroll = 0
+    private var tagPage = 0
     private let pickerRows = 6
     private let queueRows = 5
     private var appObservers: [NSObjectProtocol] = []
+
+    private var showsSideTagColumns: Bool {
+        renderer?.video != nil && (mode == .controls || mode == .queue)
+    }
 
     // Thumbnails and metadata of video files for the list
     private let metaCache = VideoMetaCache()
@@ -225,8 +241,8 @@ final class UIOverlay {
 
     private func buildControlButtons() {
         let rowH = 72.0, gap = 10.0
-        let x0 = 24.0
-        let totalW = Double(Self.texW) - 2 * x0
+        let x0 = Self.centerX + 24.0
+        let totalW = Double(Self.centerW) - 48.0
         func rectInRow(_ col: Int, _ row: Int, cols: Int) -> CGRect {
             let w = (totalW - Double(cols - 1) * gap) / Double(cols)
             let y = 16.0 + Double(3 - row) * (rowH + gap)
@@ -285,7 +301,8 @@ final class UIOverlay {
 
         // Direct 1..5 Star Rating + Favorite pills right in the header bar
         let starW = 48.0, starGap = 6.0, starY = 440.0, starH = 50.0
-        let starsStartX = Double(Self.texW) - 24.0 - 70.0 - 10.0 - (5.0 * starW + 4.0 * starGap)
+        let centerRight = Self.centerX + Double(Self.centerW)
+        let starsStartX = centerRight - 24.0 - 70.0 - 10.0 - (5.0 * starW + 4.0 * starGap)
         for s in 1...5 {
             let x = starsStartX + Double(s - 1) * (starW + starGap)
             list.append(Button(
@@ -296,13 +313,101 @@ final class UIOverlay {
                 style: .star(s)))
         }
         list.append(Button(
-            rect: CGRect(x: Double(Self.texW) - 24.0 - 70.0, y: starY, width: 70.0, height: starH),
+            rect: CGRect(x: centerRight - 24.0 - 70.0, y: starY, width: 70.0, height: starH),
             label: { isFav ? "❤️" : "🤍" },
             action: .toggleFavorite,
             highlighted: isFav,
             style: .favorite))
 
+        appendSideTagButtons(into: &list)
         buttons = list
+    }
+
+    private func appendSideTagButtons(into list: inout [Button]) {
+        guard let url = renderer?.video?.url else { return }
+        let allTags = LibraryFeedbackStore.availableCatalogTags(for: url, playlist: renderer?.playlist ?? [])
+        guard !allTags.isEmpty else {
+            tagPage = 0
+            return
+        }
+        let selectedTags = LibraryFeedbackStore.tags(for: url)
+        func isSelected(_ tag: String) -> Bool {
+            selectedTags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+        }
+
+        let padX = 12.0
+        let btnW = Self.wingCardW - 2 * padX
+        let leftX = Self.leftWingRect.minX + padX
+        let rightX = Self.rightWingRect.minX + padX
+        let topEdge = 420.0
+
+        if allTags.count <= Self.singlePageMaxTags {
+            tagPage = 0
+            let leftCount = min(7, (allTags.count + 1) / 2)
+            let btnH = 49.0, btnGap = 10.0
+            for r in 0..<leftCount {
+                let tag = allTags[r]
+                let sel = isSelected(tag)
+                let y = topEdge - btnH - Double(r) * (btnH + btnGap)
+                list.append(Button(
+                    rect: CGRect(x: leftX, y: y, width: btnW, height: btnH),
+                    label: { sel ? "✓ \(tag)" : tag },
+                    action: .toggleTag(tag),
+                    highlighted: sel,
+                    style: .tag(sel)))
+            }
+            for idx in leftCount..<allTags.count {
+                let r = idx - leftCount
+                let tag = allTags[idx]
+                let sel = isSelected(tag)
+                let y = topEdge - btnH - Double(r) * (btnH + btnGap)
+                list.append(Button(
+                    rect: CGRect(x: rightX, y: y, width: btnW, height: btnH),
+                    label: { sel ? "✓ \(tag)" : tag },
+                    action: .toggleTag(tag),
+                    highlighted: sel,
+                    style: .tag(sel)))
+            }
+        } else {
+            let perPage = Self.paginatedTagsPerPage
+            let totalPages = (allTags.count + perPage - 1) / perPage
+            tagPage = max(0, min(totalPages - 1, tagPage))
+            let start = tagPage * perPage
+            let pageTags = Array(allTags[start..<min(allTags.count, start + perPage)])
+            let leftCount = min(6, (pageTags.count + 1) / 2)
+            let btnH = 49.0, btnGap = 9.0
+            for r in 0..<leftCount {
+                let tag = pageTags[r]
+                let sel = isSelected(tag)
+                let y = topEdge - btnH - Double(r) * (btnH + btnGap)
+                list.append(Button(
+                    rect: CGRect(x: leftX, y: y, width: btnW, height: btnH),
+                    label: { sel ? "✓ \(tag)" : tag },
+                    action: .toggleTag(tag),
+                    highlighted: sel,
+                    style: .tag(sel)))
+            }
+            for idx in leftCount..<pageTags.count {
+                let r = idx - leftCount
+                let tag = pageTags[idx]
+                let sel = isSelected(tag)
+                let y = topEdge - btnH - Double(r) * (btnH + btnGap)
+                list.append(Button(
+                    rect: CGRect(x: rightX, y: y, width: btnW, height: btnH),
+                    label: { sel ? "✓ \(tag)" : tag },
+                    action: .toggleTag(tag),
+                    highlighted: sel,
+                    style: .tag(sel)))
+            }
+            list.append(Button(
+                rect: CGRect(x: leftX, y: 16.0, width: btnW, height: 50.0),
+                label: { "◀ Prev" },
+                action: .tagsPrevPage))
+            list.append(Button(
+                rect: CGRect(x: rightX, y: 16.0, width: btnW, height: 50.0),
+                label: { "More ▶" },
+                action: .tagsNextPage))
+        }
     }
 
     // MARK: - Buttons: "Format" submenu
@@ -312,9 +417,9 @@ final class UIOverlay {
     private func buildFormatButtons() {
         buttons.removeAll()
         formatLabels.removeAll()
-        let x0 = 24.0, labelW = 190.0, rowH = 56.0, gap = 10.0
+        let x0 = Self.centerX + 24.0, labelW = 190.0, rowH = 56.0, gap = 10.0
         let optX = x0 + labelW + 14.0
-        let optW = Double(Self.texW) - 24.0 - optX
+        let optW = Self.centerX + Double(Self.centerW) - 24.0 - optX
 
         func rowRect(_ i: Int) -> Double { // CG y of the bottom edge of row i (from the top)
             Double(Self.texH) - 70.0 - Double(i) * (rowH + gap) - rowH
@@ -363,7 +468,7 @@ final class UIOverlay {
         ])
 
         buttons.append(Button(
-            rect: CGRect(x: (Double(Self.texW) - 300) / 2, y: 12, width: 300, height: 52),
+            rect: CGRect(x: Self.centerX + (Double(Self.centerW) - 300) / 2, y: 12, width: 300, height: 52),
             label: { "Done" }, action: .formatDone))
     }
 
@@ -372,7 +477,7 @@ final class UIOverlay {
     private func buildQueueButtons() {
         buttons.removeAll()
         formatLabels.removeAll()
-        let x0 = 24.0, w = Double(Self.texW) - 48.0, gap = 10.0
+        let x0 = Self.centerX + 24.0, w = Double(Self.centerW) - 48.0, gap = 10.0
 
         // Top row: 5 stars + Favorite
         let currentStars = renderer?.video.map { LibraryFeedbackStore.rating(for: $0.url) } ?? 0
@@ -444,12 +549,16 @@ final class UIOverlay {
                 rect: CGRect(x: x0 + Double(i) * (bw + gap), y: 12, width: bw, height: 52),
                 label: { item.0 }, action: item.1, highlighted: item.2))
         }
+        appendSideTagButtons(into: &buttons)
     }
 
     // MARK: - Buttons: file picker mode
 
     // File opened from a command-line argument or external launch
     func setCurrentFile(_ url: URL) {
+        if currentFile?.standardizedFileURL != url.standardizedFileURL {
+            tagPage = 0
+        }
         currentFile = url
         // Opened from outside (Finder, Dock, VM bridge) while the file list was showing
         if mode == .picker {
@@ -569,8 +678,8 @@ final class UIOverlay {
 
     private func buildPickerButtons() {
         buttons.removeAll()
-        let x0 = 24.0, gap = 8.0
-        let w = Double(Self.texW) - 48.0
+        let x0 = Self.centerX + 24.0, gap = 8.0
+        let w = Double(Self.centerW) - 48.0
         let rowH = 54.0
 
         for i in 0..<pickerRows {
@@ -632,6 +741,35 @@ final class UIOverlay {
         redrawSoon()
     }
 
+    func scroll(rows: Int) {
+        if mode == .picker {
+            scrollPicker(rows: rows)
+            return
+        }
+        guard active else { return }
+        let p = cursorCGPoint()
+        if showsSideTagColumns && (p.x < Self.centerX || p.x > Self.centerX + Double(Self.centerW)) {
+            let allTags = LibraryFeedbackStore.availableCatalogTags(
+                for: renderer?.video?.url, playlist: renderer?.playlist ?? [])
+            guard allTags.count > Self.singlePageMaxTags else { return }
+            let totalPages = (allTags.count + Self.paginatedTagsPerPage - 1) / Self.paginatedTagsPerPage
+            markActivity()
+            let step = rows > 0 ? 1 : -1
+            tagPage = ((tagPage + step) % totalPages + totalPages) % totalPages
+            refreshControls()
+            return
+        }
+        if mode == .queue {
+            markActivity()
+            let count = !(renderer?.playlist.isEmpty ?? true)
+                ? (renderer?.playlist.count ?? 0)
+                : (renderer?.allMarkers.count ?? 0)
+            queueScroll = max(0, min(max(0, count - queueRows), queueScroll + rows))
+            buildQueueButtons()
+            redrawSoon()
+        }
+    }
+
     // MARK: - Lifecycle
 
     // Called every frame from the render loop
@@ -650,8 +788,19 @@ final class UIOverlay {
         if moved && NSApp.isActive {
             lastActivity = CACurrentMediaTime()
             if active && !rightHeld {
-                cursorU = min(1 + Self.marginU, max(-Self.marginU, cursorU + Double(dx) / 900.0))
-                cursorV = min(1 + Self.marginV, max(-Self.marginV, cursorV + Double(dy) / 450.0))
+                let minU: Double
+                let maxU: Double
+                if showsSideTagColumns {
+                    minU = -Self.marginU
+                    maxU = 1.0 + Self.marginU
+                } else {
+                    let cMin = Self.centerX / Double(Self.texW)
+                    let cMax = (Self.centerX + Double(Self.centerW)) / Double(Self.texW)
+                    minU = cMin - Self.marginU
+                    maxU = cMax + Self.marginU
+                }
+                cursorU = min(maxU, max(minU, cursorU + Double(dx) / Self.mouseDivisorX))
+                cursorV = min(1 + Self.marginV, max(-Self.marginV, cursorV + Double(dy) / Self.mouseDivisorY))
             } else if !active && !rightHeld && hmdWorn
                         && renderer?.passthrough?.active != true {
                 // In camera mode there is no UI at all: the panel doesn't
@@ -837,6 +986,10 @@ final class UIOverlay {
         lastActivity = CACurrentMediaTime()
         let idx = hitIndex()
         guard idx >= 0 else {
+            let p = cursorCGPoint()
+            if showsSideTagColumns && (Self.leftWingRect.contains(p) || Self.rightWingRect.contains(p)) {
+                return nil
+            }
             // Click outside buttons (or on the margin around the panel) hides
             // the panel. Without an open video keep the file list: behind it
             // is an empty scene
@@ -1010,6 +1163,24 @@ final class UIOverlay {
             renderer?.setRating(stars)
             if mode == .queue { buildQueueButtons() } else if mode == .controls { buildControlButtons() }
             redrawSoon()
+        case .toggleTag(let tag):
+            renderer?.toggleTag(tag)
+        case .tagsPrevPage:
+            let allTags = LibraryFeedbackStore.availableCatalogTags(
+                for: renderer?.video?.url, playlist: renderer?.playlist ?? [])
+            if allTags.count > Self.singlePageMaxTags {
+                let totalPages = (allTags.count + Self.paginatedTagsPerPage - 1) / Self.paginatedTagsPerPage
+                tagPage = ((tagPage - 1) % totalPages + totalPages) % totalPages
+                refreshControls()
+            }
+        case .tagsNextPage:
+            let allTags = LibraryFeedbackStore.availableCatalogTags(
+                for: renderer?.video?.url, playlist: renderer?.playlist ?? [])
+            if allTags.count > Self.singlePageMaxTags {
+                let totalPages = (allTags.count + Self.paginatedTagsPerPage - 1) / Self.paginatedTagsPerPage
+                tagPage = (tagPage + 1) % totalPages
+                refreshControls()
+            }
         case .queueSelectPlaylist(let idx):
             renderer?.onOpenPlaylistEntry?(idx)
             mode = .controls
@@ -1120,7 +1291,7 @@ final class UIOverlay {
             return
         }
 
-        let bgRect = CGRect(x: 4, y: 4, width: Self.texW - 8, height: Self.texH - 8)
+        let bgRect = CGRect(x: Self.centerX + 4, y: 4, width: Double(Self.centerW) - 8, height: Double(Self.texH) - 8)
         let bgPath = CGPath(roundedRect: bgRect, cornerWidth: 26, cornerHeight: 26, transform: nil)
         ctx.addPath(bgPath)
         ctx.setFillColor(CGColor(red: 0.05, green: 0.07, blue: 0.12, alpha: 0.90))
@@ -1130,10 +1301,14 @@ final class UIOverlay {
         ctx.setLineWidth(1.5)
         ctx.strokePath()
 
+        if showsSideTagColumns {
+            drawSideTagColumnsChrome(ctx)
+        }
+
         // Subtle header divider in controls mode
         if mode == .controls {
             ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.08))
-            ctx.fill(CGRect(x: 24, y: 432, width: Double(Self.texW) - 48, height: 1.5))
+            ctx.fill(CGRect(x: Self.centerX + 24, y: 432, width: Double(Self.centerW) - 48, height: 1.5))
         }
 
         // Hover star preview (hovering star 4 highlights stars 1..4)
@@ -1178,6 +1353,23 @@ final class UIOverlay {
                     strokeColor = CGColor(red: 0.96, green: 0.35, blue: 0.50, alpha: 0.55)
                 } else {
                     ctx.setFillColor(CGColor(red: 0.14, green: 0.16, blue: 0.22, alpha: 0.92))
+                }
+            case .tag(let selected):
+                if selected {
+                    if hovered {
+                        ctx.setFillColor(CGColor(red: 0.15, green: 0.54, blue: 0.46, alpha: 0.98))
+                        strokeColor = CGColor(red: 0.46, green: 0.98, blue: 0.82, alpha: 0.92)
+                    } else {
+                        ctx.setFillColor(CGColor(red: 0.11, green: 0.42, blue: 0.36, alpha: 0.95))
+                        strokeColor = CGColor(red: 0.30, green: 0.88, blue: 0.72, alpha: 0.72)
+                    }
+                    textColor = NSColor(calibratedRed: 0.90, green: 1.0, blue: 0.96, alpha: 1.0)
+                } else if hovered {
+                    ctx.setFillColor(CGColor(red: 0.26, green: 0.35, blue: 0.78, alpha: 0.96))
+                    strokeColor = CGColor(red: 0.58, green: 0.70, blue: 1.0, alpha: 0.75)
+                } else {
+                    ctx.setFillColor(CGColor(red: 0.13, green: 0.16, blue: 0.23, alpha: 0.94))
+                    textColor = NSColor(calibratedWhite: 0.90, alpha: 1.0)
                 }
             case .primary:
                 if hovered {
@@ -1227,15 +1419,19 @@ final class UIOverlay {
                 continue
             }
             let fontSize: CGFloat
-            switch mode {
-            case .picker: fontSize = 26
-            case .format: fontSize = 22
-            case .queue: fontSize = 21
-            case .controls:
-                switch b.style {
-                case .star: fontSize = 29
-                case .favorite: fontSize = 24
-                default: fontSize = 24
+            if case .tag = b.style {
+                fontSize = 21
+            } else {
+                switch mode {
+                case .picker: fontSize = 26
+                case .format: fontSize = 22
+                case .queue: fontSize = 21
+                case .controls:
+                    switch b.style {
+                    case .star: fontSize = 29
+                    case .favorite: fontSize = 24
+                    default: fontSize = 24
+                    }
                 }
             }
             let labelText: String
@@ -1257,10 +1453,10 @@ final class UIOverlay {
         }
 
         // Header at the top
-        let topRect = CGRect(x: 24, y: Double(Self.texH) - 68, width: Double(Self.texW) - 48, height: 48)
+        let topRect = CGRect(x: Self.centerX + 24, y: Double(Self.texH) - 68, width: Double(Self.centerW) - 48, height: 48)
         switch mode {
         case .controls:
-            let headerLeft = CGRect(x: 24, y: 440, width: 604, height: 50)
+            let headerLeft = CGRect(x: Self.centerX + 24, y: 440, width: 604, height: 50)
             if let player = renderer?.video?.player, let item = player.currentItem {
                 let progress = "\(timeString(player.currentTime())) / \(timeString(item.duration))"
                 let title = renderer?.currentTitle.map { String($0.prefix(34)) } ?? ""
@@ -1291,6 +1487,67 @@ final class UIOverlay {
         NSGraphicsContext.restoreGraphicsState()
         ctx.restoreGState()
         upload(ctx)
+    }
+
+    private func drawSideTagColumnsChrome(_ ctx: CGContext) {
+        for wingRect in [Self.leftWingRect, Self.rightWingRect] {
+            let path = CGPath(roundedRect: wingRect, cornerWidth: 24, cornerHeight: 24, transform: nil)
+            ctx.addPath(path)
+            ctx.setFillColor(CGColor(red: 0.05, green: 0.07, blue: 0.12, alpha: 0.90))
+            ctx.fillPath()
+            ctx.addPath(path)
+            ctx.setStrokeColor(CGColor(red: 0.45, green: 0.56, blue: 0.78, alpha: 0.30))
+            ctx.setLineWidth(1.5)
+            ctx.strokePath()
+        }
+
+        let padX = 12.0
+        let innerW = Self.wingCardW - 2 * padX
+        let leftInnerX = Self.leftWingRect.minX + padX
+        let rightInnerX = Self.rightWingRect.minX + padX
+
+        ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.08))
+        ctx.fill(CGRect(x: leftInnerX, y: 432, width: innerW, height: 1.5))
+        ctx.fill(CGRect(x: rightInnerX, y: 432, width: innerW, height: 1.5))
+
+        let url = renderer?.video?.url
+        let allTags = LibraryFeedbackStore.availableCatalogTags(for: url, playlist: renderer?.playlist ?? [])
+        let selCount = url.map { LibraryFeedbackStore.tags(for: $0).count } ?? 0
+
+        let leftHeader = CGRect(x: leftInnerX, y: 440, width: innerW, height: 50)
+        let leftTitle = selCount > 0 ? "🏷 Tags (\(selCount))" : "🏷 Tags"
+        let leftColor = selCount > 0
+            ? NSColor(calibratedRed: 0.48, green: 0.96, blue: 0.80, alpha: 1.0)
+            : NSColor(calibratedWhite: 0.93, alpha: 1.0)
+        drawText(leftTitle, in: leftHeader, size: 22, color: leftColor)
+
+        let rightHeader = CGRect(x: rightInnerX, y: 440, width: innerW, height: 50)
+        let rightTitle: String
+        if allTags.count > Self.singlePageMaxTags {
+            let totalPages = (allTags.count + Self.paginatedTagsPerPage - 1) / Self.paginatedTagsPerPage
+            rightTitle = "Page \(min(totalPages, tagPage + 1)) / \(totalPages)"
+        } else if !allTags.isEmpty {
+            rightTitle = "Top \(allTags.count) Tags"
+        } else {
+            rightTitle = "Catalog"
+        }
+        drawText(rightTitle, in: rightHeader, size: 20,
+                 color: NSColor(calibratedRed: 0.72, green: 0.82, blue: 0.96, alpha: 1.0))
+
+        if allTags.isEmpty {
+            drawText("No catalog tags",
+                     in: CGRect(x: leftInnerX, y: 230, width: innerW, height: 32),
+                     size: 19, color: NSColor(calibratedWhite: 0.60, alpha: 1.0))
+            drawText("synced yet",
+                     in: CGRect(x: leftInnerX, y: 200, width: innerW, height: 28),
+                     size: 17, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
+            drawText("Open from Library",
+                     in: CGRect(x: rightInnerX, y: 230, width: innerW, height: 32),
+                     size: 18, color: NSColor(calibratedWhite: 0.60, alpha: 1.0))
+            drawText("to load top tags",
+                     in: CGRect(x: rightInnerX, y: 200, width: innerW, height: 28),
+                     size: 17, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
+        }
     }
 
     private func drawTimeline(_ ctx: CGContext, rect: CGRect, showPreview: Bool) {
@@ -1505,7 +1762,7 @@ final class UIOverlay {
             var fontSize = 32.0
             var textW = Double(NSAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)]).size().width)
-            let maxTextW = Double(Self.texW) - 88
+            let maxTextW = Double(Self.centerW) - 88
             if textW > maxTextW {
                 fontSize *= maxTextW / textW
                 textW = maxTextW

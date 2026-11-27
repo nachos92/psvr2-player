@@ -332,7 +332,7 @@ final class PlayerView: MTKView {
         }
         scrollAccum += event.scrollingDeltaY / (event.hasPreciseScrollingDeltas ? 28 : 1)
         while abs(scrollAccum) >= 1 {
-            renderer?.overlay?.scrollPicker(rows: scrollAccum > 0 ? -1 : 1)
+            renderer?.overlay?.scroll(rows: scrollAccum > 0 ? -1 : 1)
             scrollAccum -= scrollAccum > 0 ? 1 : -1
         }
     }

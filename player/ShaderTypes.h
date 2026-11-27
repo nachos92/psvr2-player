@@ -11,7 +11,7 @@ typedef simd_float4 float4;
 #endif
 
 // Shared optical / UI / multi-wall constants between Swift and Metal.
-#define PSVR2_UI_MARGIN_U 0.05f
+#define PSVR2_UI_MARGIN_U 0.035f
 #define PSVR2_UI_MARGIN_V 0.10f
 #define PSVR2_WALL_ANGLE_RAD 0.84f
 #define PSVR2_WALL_FALLOFF_RAD 0.72f
