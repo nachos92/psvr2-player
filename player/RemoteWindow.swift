@@ -170,6 +170,102 @@ private final class RemoteButton: NSButton {
     }
 }
 
+private final class RemoteSeekBarView: NSView {
+    var fraction: Double = 0 {
+        didSet {
+            if abs(oldValue - fraction) > 0.0005 { needsDisplay = true }
+        }
+    }
+    var markerFractions: [(fraction: Double, isBookmark: Bool)] = [] {
+        didSet { needsDisplay = true }
+    }
+    var onSeekFraction: ((Double) -> Void)?
+    private var dragging = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let trackH: CGFloat = 8
+        let trackRect = NSRect(x: 8, y: (bounds.height - trackH) / 2, width: max(10, bounds.width - 16), height: trackH)
+        NSColor(calibratedWhite: 0.25, alpha: 0.9).setFill()
+        NSBezierPath(roundedRect: trackRect, xRadius: 4, yRadius: 4).fill()
+
+        let f = max(0, min(1, fraction))
+        if f > 0 {
+            let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY, width: trackRect.width * f, height: trackH)
+            NSColor(calibratedRed: 0.34, green: 0.56, blue: 0.98, alpha: 1.0).setFill()
+            NSBezierPath(roundedRect: fillRect, xRadius: 4, yRadius: 4).fill()
+        }
+
+        for m in markerFractions {
+            let mx = trackRect.minX + trackRect.width * max(0, min(1, m.fraction))
+            (m.isBookmark
+                ? NSColor(calibratedRed: 0.96, green: 0.35, blue: 0.65, alpha: 1.0)
+                : NSColor(calibratedRed: 0.98, green: 0.76, blue: 0.20, alpha: 1.0)).setFill()
+            NSRect(x: mx - 1.5, y: trackRect.minY - 3, width: 3, height: trackH + 6).fill()
+        }
+
+        let kx = trackRect.minX + trackRect.width * f
+        let knob = NSRect(x: kx - 7, y: bounds.midY - 7, width: 14, height: 14)
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: knob).fill()
+    }
+
+    private func fractionFor(_ event: NSEvent) -> Double {
+        let pt = convert(event.locationInWindow, from: nil)
+        let w = max(10, bounds.width - 16)
+        return max(0, min(1, Double((pt.x - 8) / w)))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragging = true
+        fraction = fractionFor(event)
+        onSeekFraction?(fraction)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard dragging else { return }
+        fraction = fractionFor(event)
+        onSeekFraction?(fraction)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard dragging else { return }
+        dragging = false
+        fraction = fractionFor(event)
+        onSeekFraction?(fraction)
+    }
+}
+
+private final class RemoteDropView: NSView {
+    var onDropURLs: (([URL]) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let items = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL],
+              !items.isEmpty else { return [] }
+        return .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL],
+              !urls.isEmpty else { return false }
+        onDropURLs?(urls)
+        return true
+    }
+}
+
 final class RemoteControlWindow {
     let window: NSWindow
     private var controlValues: [String: NSTextField] = [:]
@@ -181,6 +277,9 @@ final class RemoteControlWindow {
     private var remoteFixHev1Button: RemoteButton?
     private var pendingHev1FixURL: URL?
     private var remoteStarButtons: [RemoteButton] = []
+    private var seekBarView: RemoteSeekBarView?
+    private var volumeSlider: NSSlider?
+    private var brightnessSlider: NSSlider?
     private var logTextView: NSTextView?
     private var logScrollView: NSScrollView?
     private var copyLogButton: NSButton?
@@ -221,29 +320,44 @@ final class RemoteControlWindow {
     var onCycleSharpness: (() -> Void)?
     var onToggleFnMode: (() -> Void)?
     var onFixHev1: (() -> Void)?
+    var onSeekFraction: ((Double) -> Void)?
+    var onSetVolume: ((Float) -> Void)?
+    var onSetBrightness: ((Float) -> Void)?
+    var onDropURLs: (([URL]) -> Void)?
 
     init?(screen: NSScreen) {
         let vis = screen.visibleFrame
+        let initialFrame = NSRect(
+            x: vis.midX - min(1060, vis.width * 0.86) / 2,
+            y: vis.midY - min(820, vis.height * 0.88) / 2,
+            width: min(1060, vis.width * 0.86),
+            height: min(820, vis.height * 0.88))
         let win = NSWindow(
-            contentRect: vis, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: initialFrame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false, screen: screen)
         win.title = "GAV PSVR2 Player — Remote"
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(calibratedRed: 0.055, green: 0.075, blue: 0.125, alpha: 1.0)
         win.collectionBehavior = [.fullScreenPrimary]
         win.minSize = NSSize(width: 820, height: 640)
-        win.setFrame(vis, display: true)
+        if !win.setFrameAutosaveName("RemoteControlWindow") {
+            win.setFrame(initialFrame, display: true)
+        }
         win.isReleasedWhenClosed = false
-        guard let content = win.contentView else { return nil }
-        content.wantsLayer = true
+        let dropContent = RemoteDropView(frame: win.contentRect(forFrameRect: win.frame))
+        dropContent.wantsLayer = true
+        win.contentView = dropContent
         self.window = win
+        dropContent.onDropURLs = { [weak self] urls in
+            self?.onDropURLs?(urls)
+        }
 
         closeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: win, queue: .main) { _ in
             NSApp.terminate(nil)
         }
 
-        buildLayout(in: content)
+        buildLayout(in: dropContent)
         refreshLogs()
         LogStream.onUpdate = { [weak self] in
             self?.refreshLogs()
@@ -345,7 +459,14 @@ final class RemoteControlWindow {
         fixHev1Btn.setContentHuggingPriority(.required, for: .horizontal)
         heroRating.setContentHuggingPriority(.required, for: .horizontal)
 
-        let heroStack = NSStackView(views: [heroTitle, heroSubRow])
+        let seekBar = RemoteSeekBarView()
+        seekBar.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        seekBar.onSeekFraction = { [weak self] f in
+            self?.onSeekFraction?(f)
+        }
+        seekBarView = seekBar
+
+        let heroStack = NSStackView(views: [heroTitle, heroSubRow, seekBar])
         heroStack.orientation = .vertical
         heroStack.alignment = .leading
         heroStack.spacing = 8
@@ -353,10 +474,11 @@ final class RemoteControlWindow {
         heroCard.addSubview(heroStack)
         NSLayoutConstraint.activate([
             heroStack.topAnchor.constraint(equalTo: heroCard.topAnchor, constant: 14),
-            heroStack.bottomAnchor.constraint(equalTo: heroCard.bottomAnchor, constant: -14),
+            heroStack.bottomAnchor.constraint(equalTo: heroCard.bottomAnchor, constant: -12),
             heroStack.leadingAnchor.constraint(equalTo: heroCard.leadingAnchor, constant: 20),
             heroStack.trailingAnchor.constraint(equalTo: heroCard.trailingAnchor, constant: -20),
             heroSubRow.widthAnchor.constraint(equalTo: heroStack.widthAnchor),
+            seekBar.widthAnchor.constraint(equalTo: heroStack.widthAnchor),
         ])
 
         // 2. Command Deck: two balanced cards (Playback | VR & Audio) + Rating strip
@@ -459,6 +581,35 @@ final class RemoteControlWindow {
                                       verticalHugging: .init(140))
         remoteFavButton = favBtn
         let rateRow = makeButtonRow(remoteStarButtons + [favBtn], verticalHugging: .init(140))
+
+        // Compact Volume & OLED Brightness sliders
+        let volIcon = makeLabel("🔊 Volume", size: 13.5, color: NSColor(calibratedWhite: 0.78, alpha: 1.0), weight: .semibold)
+        let volSld = NSSlider(value: 1.0, minValue: 0.0, maxValue: 1.0, target: self, action: #selector(remoteVolumeChanged(_:)))
+        volSld.isContinuous = true
+        volumeSlider = volSld
+
+        let briIcon = makeLabel("☀ OLED Brightness", size: 13.5, color: NSColor(calibratedWhite: 0.78, alpha: 1.0), weight: .semibold)
+        let briSld = NSSlider(value: Double(HeadsetBrightness.value), minValue: 0.1, maxValue: 1.0, target: self, action: #selector(remoteBrightnessChanged(_:)))
+        briSld.isContinuous = true
+        brightnessSlider = briSld
+
+        let slidersCard = makeCard()
+        let slidersRow = NSStackView(views: [volIcon, volSld, briIcon, briSld])
+        slidersRow.orientation = .horizontal
+        slidersRow.alignment = .centerY
+        slidersRow.spacing = 12
+        slidersRow.translatesAutoresizingMaskIntoConstraints = false
+        slidersCard.addSubview(slidersRow)
+        volIcon.setContentHuggingPriority(.required, for: .horizontal)
+        briIcon.setContentHuggingPriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            slidersRow.topAnchor.constraint(equalTo: slidersCard.topAnchor, constant: 8),
+            slidersRow.bottomAnchor.constraint(equalTo: slidersCard.bottomAnchor, constant: -8),
+            slidersRow.leadingAnchor.constraint(equalTo: slidersCard.leadingAnchor, constant: 16),
+            slidersRow.trailingAnchor.constraint(equalTo: slidersCard.trailingAnchor, constant: -16),
+            volSld.widthAnchor.constraint(equalTo: briSld.widthAnchor),
+        ])
+        slidersCard.setContentHuggingPriority(.required, for: .vertical)
 
         // 3. Status Cards
         func buildInfoCard(title: String, rows: [(name: String, id: String, key: String)]) -> NSView {
@@ -664,10 +815,10 @@ final class RemoteControlWindow {
         bottomSpacer.setContentHuggingPriority(.init(180), for: .vertical)
         bottomSpacer.heightAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
 
-        let rootStack = NSStackView(views: [heroCard, alertCard, ctaDeck, rateRow, cardsRow, bottomSpacer, footer, logCard])
+        let rootStack = NSStackView(views: [heroCard, alertCard, ctaDeck, rateRow, slidersCard, cardsRow, bottomSpacer, footer, logCard])
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
-        rootStack.spacing = 12
+        rootStack.spacing = 10
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(rootStack)
 
@@ -680,6 +831,7 @@ final class RemoteControlWindow {
             alertCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             ctaDeck.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             rateRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            slidersCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             cardsRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             footer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             logCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
@@ -761,6 +913,8 @@ final class RemoteControlWindow {
     @objc private func remoteCycleSharpness() { onCycleSharpness?() }
     @objc private func remoteToggleFnMode() { onToggleFnMode?() }
     @objc private func remoteFixHev1() { onFixHev1?() }
+    @objc private func remoteVolumeChanged(_ sender: NSSlider) { onSetVolume?(sender.floatValue) }
+    @objc private func remoteBrightnessChanged(_ sender: NSSlider) { onSetBrightness?(sender.floatValue) }
 
     func setFixHev1Busy(_ busy: Bool) {
         remoteFixHev1Button?.isEnabled = !busy
@@ -839,14 +993,27 @@ final class RemoteControlWindow {
                 remoteFavButton?.setColors(bg: Self.defaultBtnBg, border: Self.defaultBtnBorder)
             }
 
+            let volVal = v.deviceVolume() ?? v.player.volume
             let volTxt = v.player.isMuted
                 ? "🔇 Muted"
-                : (v.deviceVolume().map { "\(Int($0 * 100))%" } ?? "\(Int(v.player.volume * 100))%")
+                : "\(Int((volVal * 100).rounded()))%"
             set("volspeed", "\(volTxt) · \(String(format: "%g×", r.playbackRate))")
+            volumeSlider?.floatValue = volVal
+            if let dur = (v.player.currentItem?.duration.isNumeric == true ? v.player.currentItem?.duration.seconds : nil) ?? v.durationSeconds,
+               dur > 0 {
+                let cur = v.player.currentTime().seconds
+                seekBarView?.fraction = cur.isFinite ? max(0, min(1, cur / dur)) : 0
+                seekBarView?.markerFractions = r.allMarkers.map { ($0.time / dur, $0.isBookmark) }
+            } else {
+                seekBarView?.fraction = 0
+                seekBarView?.markerFractions = []
+            }
         } else {
             set("heroTitle", "File Picker open in headset")
             set("heroPos", (r.passthrough?.active == true) ? "👁 PASSTHROUGH" : "Waiting for video")
             set("heroRating", "")
+            seekBarView?.fraction = 0
+            seekBarView?.markerFractions = []
             remoteFixHev1Button?.isHidden = (pendingHev1FixURL == nil)
             remotePlayButton?.title = "⏯ Play/Pause"
             for btn in remoteStarButtons {
@@ -857,6 +1024,7 @@ final class RemoteControlWindow {
             remoteFavButton?.setColors(bg: Self.defaultBtnBg, border: Self.defaultBtnBorder)
             set("volspeed", String(format: "— · %g×", r.playbackRate))
         }
+        brightnessSlider?.floatValue = HeadsetBrightness.value
 
         set("audio", r.video?.audioRouteLabel ?? AudioTargetStore.current.label)
 
@@ -910,6 +1078,7 @@ final class RemoteControlWindow {
         }
         let blkTag = r.config.blackLevel > 0.005 ? " · Blk:\(r.blackLevelLabel)" : ""
         set("bright", "\(r.sharpnessMode.label) · \(Int((HeadsetBrightness.value * 100).rounded()))%\(hdrBadge)\(blkTag)")
-        set("track", "\(r.tracker.connected ? "SLAM OK" : "NO USB") · \(Int(r.panelHz)) Hz")
+        let trackModeStr = r.tracker.trackingMode == 2 ? "Dark 3DoF" : (r.tracker.connected ? "SLAM 6DoF" : "NO USB")
+        set("track", "\(trackModeStr) · IPD \(r.currentIPDMm)mm · \(Int(r.panelHz)) Hz")
     }
 }

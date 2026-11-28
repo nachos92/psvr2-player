@@ -34,6 +34,9 @@ final class HeadTracker {
     private var didAutoRecenter = false
     private let correction = simd_quatf(ix: 0, iy: 0, iz: sqrt(0.5), r: sqrt(0.5))
     var connected = false
+    // 0 = disconnected, 1 = SLAM 6DoF, 2 = Dark Room 3DoF (IMU fallback)
+    private(set) var trackingMode: Int32 = 0
+    var freeRollInBedMode = false
     var predictionEnabled = true
     // Pose lookahead = time from the pose sample to the photons.
     var displayTimedLookahead = true
@@ -49,7 +52,8 @@ final class HeadTracker {
                 let ptr = raw.baseAddress!.assumingMemoryBound(to: Float.self)
                 return psvr2_get_predicted_quat(frameLookaheadS, ptr)
             }
-            guard ok == 1 else { return nil }
+            trackingMode = ok
+            guard ok >= 1 else { return nil }
             let mapped = simd_quatf(ix: q.y, iy: q.z, iz: q.w, r: q.x)
             return (correction * mapped).normalized
         }
@@ -62,15 +66,17 @@ final class HeadTracker {
                 return psvr2_get_pose(qPtr, pPtr)
             }
         }
-        guard ok == 1 else { return nil }
+        trackingMode = ok
+        guard ok >= 1 else { return nil }
         let mapped = simd_quatf(ix: -q.z, iy: -q.y, iz: q.w, r: q.x)
         return (correction * mapped).normalized
     }
 
-    // Manual view adjustment (dragging the scene with the right button): pitch only.
+    // Manual view adjustment (dragging the scene with the right button): pitch + optional roll.
     private var offsetTarget = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     private var offsetCurrent = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     private var manualPitch: Float = 0
+    private var manualRoll: Float = 0
     var basePitchDeg: Float = 0 {
         didSet {
             updateOffsetTarget(immediate: false)
@@ -84,7 +90,9 @@ final class HeadTracker {
     }
 
     private func updateOffsetTarget(immediate: Bool) {
-        offsetTarget = simd_quatf(angle: totalPitchRad(), axis: SIMD3<Float>(1, 0, 0))
+        let pitchQ = simd_quatf(angle: totalPitchRad(), axis: SIMD3<Float>(1, 0, 0))
+        let rollQ = simd_quatf(angle: manualRoll, axis: SIMD3<Float>(0, 0, 1))
+        offsetTarget = rollQ * pitchQ
         if immediate {
             offsetCurrent = offsetTarget
         }
@@ -93,11 +101,12 @@ final class HeadTracker {
     func requestRecenter() {
         didAutoRecenter = false
         manualPitch = 0
+        manualRoll = 0
         updateOffsetTarget(immediate: true)
     }
 
     // Full recenter (long Fn press): the video center goes exactly where the
-    // gaze points right now, including head pitch. For watching while lying down
+    // gaze points right now, including head pitch (and head roll if freeRollInBedMode is active).
     func requestFullRecenter() {
         guard let q = currentOrientation() else {
             requestRecenter()
@@ -109,6 +118,13 @@ final class HeadTracker {
         didAutoRecenter = true
         let baseRad = basePitchDeg * .pi / 180
         manualPitch = max(-1.4, min(1.4, -asin(max(-1, min(1, f.y))) - baseRad))
+        if freeRollInBedMode {
+            let yawPitch = simd_quatf(angle: totalPitchRad(), axis: SIMD3<Float>(1, 0, 0)) * recenter * q
+            let right = yawPitch.act(SIMD3<Float>(1, 0, 0))
+            manualRoll = max(-1.2, min(1.2, -atan2(right.y, max(0.05, right.x))))
+        } else {
+            manualRoll = 0
+        }
         updateOffsetTarget(immediate: true)
     }
 

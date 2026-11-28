@@ -20,6 +20,11 @@ final class SpatialAudioContext {
     private var lastAudioState = State()
     private var prevGainL: Float = 1.0
     private var prevGainR: Float = 1.0
+    private var lpStateL: Float = 0.0
+    private var lpStateR: Float = 0.0
+    private var delayBufL = [Float](repeating: 0, count: 64)
+    private var delayBufR = [Float](repeating: 0, count: 64)
+    private var delayWriteIdx: Int = 0
 
     func update(enabled: Bool, yawRad: Float) {
         stateLock.withLock { state in
@@ -36,14 +41,28 @@ final class SpatialAudioContext {
 
         let targetL: Float
         let targetR: Float
+        let delaySamplesL: Int
+        let delaySamplesR: Int
+        let shadowAlphaL: Float
+        let shadowAlphaR: Float
         if lastAudioState.enabled {
-            // Smooth head-tracked stereo pan: looking right (yaw > 0) shifts front audio to left ear
+            // Smooth head-tracked stereo pan + binaural ITD (~0.58 ms max) + head-shadow low-pass
             let pan = max(-0.85, min(0.85, -sinf(lastAudioState.yawRad)))
             targetL = pan > 0 ? max(0.32, 1.0 - pan * 0.72) : 1.0
             targetR = pan < 0 ? max(0.32, 1.0 + pan * 0.72) : 1.0
+            let maxItdSamples: Float = 28.0
+            delaySamplesL = pan > 0 ? Int((pan * maxItdSamples).rounded()) : 0
+            delaySamplesR = pan < 0 ? Int((-pan * maxItdSamples).rounded()) : 0
+            // One-pole lowpass coeff (1.0 = bypass, 0.25 = muffled far ear)
+            shadowAlphaL = pan > 0 ? max(0.25, 1.0 - pan * 0.65) : 1.0
+            shadowAlphaR = pan < 0 ? max(0.25, 1.0 + pan * 0.65) : 1.0
         } else {
             targetL = 1.0
             targetR = 1.0
+            delaySamplesL = 0
+            delaySamplesR = 0
+            shadowAlphaL = 1.0
+            shadowAlphaR = 1.0
         }
 
         let startL = prevGainL
@@ -51,7 +70,8 @@ final class SpatialAudioContext {
         prevGainL = targetL
         prevGainR = targetR
 
-        if startL == 1.0 && targetL == 1.0 && startR == 1.0 && targetR == 1.0 {
+        if startL == 1.0 && targetL == 1.0 && startR == 1.0 && targetR == 1.0 &&
+           delaySamplesL == 0 && delaySamplesR == 0 {
             return
         }
 
@@ -59,22 +79,42 @@ final class SpatialAudioContext {
         let denom = Float(max(1, frames - 1))
         let stepL = (targetL - startL) / denom
         let stepR = (targetR - startR) / denom
+        let mask = delayBufL.count - 1
 
         if abl.count == 2 {
             if let ptrL = abl[0].mData?.assumingMemoryBound(to: Float.self),
-               abl[0].mDataByteSize >= UInt32(frames * MemoryLayout<Float>.size) {
-                for i in 0..<frames { ptrL[i] *= startL + Float(i) * stepL }
-            }
-            if let ptrR = abl[1].mData?.assumingMemoryBound(to: Float.self),
+               let ptrR = abl[1].mData?.assumingMemoryBound(to: Float.self),
+               abl[0].mDataByteSize >= UInt32(frames * MemoryLayout<Float>.size),
                abl[1].mDataByteSize >= UInt32(frames * MemoryLayout<Float>.size) {
-                for i in 0..<frames { ptrR[i] *= startR + Float(i) * stepR }
+                for i in 0..<frames {
+                    let inL = ptrL[i]
+                    let inR = ptrR[i]
+                    delayBufL[delayWriteIdx] = inL
+                    delayBufR[delayWriteIdx] = inR
+                    let dL = delayBufL[(delayWriteIdx - delaySamplesL) & mask]
+                    let dR = delayBufR[(delayWriteIdx - delaySamplesR) & mask]
+                    delayWriteIdx = (delayWriteIdx + 1) & mask
+                    lpStateL += shadowAlphaL * (dL - lpStateL)
+                    lpStateR += shadowAlphaR * (dR - lpStateR)
+                    ptrL[i] = lpStateL * (startL + Float(i) * stepL)
+                    ptrR[i] = lpStateR * (startR + Float(i) * stepR)
+                }
             }
         } else if abl.count == 1, abl[0].mNumberChannels == 2,
                   let ptr = abl[0].mData?.assumingMemoryBound(to: Float.self),
                   abl[0].mDataByteSize >= UInt32(frames * 2 * MemoryLayout<Float>.size) {
             for i in 0..<frames {
-                ptr[i * 2] *= startL + Float(i) * stepL
-                ptr[i * 2 + 1] *= startR + Float(i) * stepR
+                let inL = ptr[i * 2]
+                let inR = ptr[i * 2 + 1]
+                delayBufL[delayWriteIdx] = inL
+                delayBufR[delayWriteIdx] = inR
+                let dL = delayBufL[(delayWriteIdx - delaySamplesL) & mask]
+                let dR = delayBufR[(delayWriteIdx - delaySamplesR) & mask]
+                delayWriteIdx = (delayWriteIdx + 1) & mask
+                lpStateL += shadowAlphaL * (dL - lpStateL)
+                lpStateR += shadowAlphaR * (dR - lpStateR)
+                ptr[i * 2] = lpStateL * (startL + Float(i) * stepL)
+                ptr[i * 2 + 1] = lpStateR * (startR + Float(i) * stepR)
             }
         }
     }
@@ -133,6 +173,7 @@ final class VideoSource {
     var onFailed: ((String) -> Void)?
     var onPlaybackEnded: (() -> Void)?
     var onDurationLoaded: ((Double) -> Void)?
+    var onAudioMutedFallback: (() -> Void)?
     // Format hints found in the track: ProjectionKind, ViewPackingKind, MV-HEVC stereo pair
     var onFormatMetadata: ((String?, String?, Bool) -> Void)?
     private var loggedFormat = false
@@ -315,6 +356,8 @@ final class VideoSource {
         if t >= d - 30 {
             WatchedStore.setWatched(true, for: url)
             ResumeStore.set(nil, for: url)
+        } else if t >= 10 {
+            ResumeStore.set(t, for: url)
         }
     }
 
@@ -602,6 +645,9 @@ final class VideoSource {
 
         print("[audio] No usable USB PS VR2 output found (outputs: \(allOutputs.joined(separator: ", "))) — muting Mac speakers while Headset audio is selected")
         routeAudioToMac(fallbackReason: "Muted (no VR jack/USB out)", muted: true)
+        DispatchQueue.main.async { [weak self] in
+            self?.onAudioMutedFallback?()
+        }
     }
 
     private static let virtualMainVolume = AudioObjectPropertySelector(0x766D_7663) // 'vmvc'

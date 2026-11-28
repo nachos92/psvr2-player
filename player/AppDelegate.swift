@@ -2,6 +2,7 @@
 
 import AppKit
 import AVFoundation
+import MediaPlayer
 import Metal
 import MetalKit
 
@@ -192,6 +193,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.onOpenFile = { [weak self] url in
             self?.loadVideo(url)
         }
+        overlay.onLiveScrub = { [weak self] fraction in
+            self?.playerView?.seekToFraction(fraction)
+        }
         overlay.onWindowLevelRequest = { [weak self] onTop in
             onTop ? self?.hideAccessHelper() : self?.showAccessHelper()
         }
@@ -365,6 +369,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         RunLoop.main.add(pollTimer, forMode: .common)
         bridgePollTimer = pollTimer
 
+        setupMediaRemoteCommands()
+
         print("[player] Controls: Space pause · Fn (PS5) 1× cam / 2× recenter / hold full recenter · R recenter")
         print("[player]           ←/→ ±15s · Shift+←/→ prev/next video · ↑/↓ volume · Z zoom (or cam zoom)")
         print("[player]           B cam · M cam mode · ,/. conv/depth · 9/0 brightness · F proj · G stereo · Q quit")
@@ -414,15 +420,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rc.onFixHev1 = { [weak self] in
             self?.fixCurrentHev1Video()
         }
+        rc.onSeekFraction = { [weak self] fraction in
+            self?.playerView?.seekToFraction(fraction)
+        }
+        rc.onSetVolume = { [weak self] vol in
+            guard let self, let r = self.renderer, let v = r.video else { return }
+            let clamped = max(0, min(1, vol))
+            if v.setDeviceVolume(clamped) {
+                v.player.volume = 1
+            } else {
+                v.player.volume = clamped
+                r.masterVolume = clamped
+                UserDefaults.standard.set(clamped, forKey: "volume")
+            }
+        }
+        rc.onSetBrightness = { [weak self] val in
+            let delta = val - HeadsetBrightness.value
+            let newVal = HeadsetBrightness.change(by: delta)
+            self?.renderer?.overlay?.showOSD("Brightness \(Int((newVal * 100).rounded()))%")
+        }
+        rc.onDropURLs = { [weak self] urls in
+            guard let self, let first = urls.first else { return }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), isDir.boolValue {
+                self.renderer?.overlay?.openPicker(startDir: first)
+            } else {
+                self.loadVideo(first)
+            }
+        }
         remoteControl = rc
         rc.updateStatus(renderer: renderer)
-        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.remoteControl?.updateStatus(renderer: self.renderer)
             self.syncNowPlayingState()
         }
         RunLoop.main.add(timer, forMode: .common)
         statusTimer = timer
+    }
+
+    private func setupMediaRemoteCommands() {
+        let cc = MPRemoteCommandCenter.shared()
+        cc.playCommand.addTarget { [weak self] _ in
+            guard let self, let p = self.renderer?.video?.player else { return .noActionableNowPlayingItem }
+            if p.rate == 0 { self.playerView?.togglePause() }
+            return .success
+        }
+        cc.pauseCommand.addTarget { [weak self] _ in
+            guard let self, let p = self.renderer?.video?.player else { return .noActionableNowPlayingItem }
+            if p.rate != 0 { self.playerView?.togglePause() }
+            return .success
+        }
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            guard let self, self.renderer?.video != nil else { return .noActionableNowPlayingItem }
+            self.playerView?.togglePause()
+            return .success
+        }
+        cc.nextTrackCommand.addTarget { [weak self] _ in
+            self?.playNext(random: false)
+            return .success
+        }
+        cc.previousTrackCommand.addTarget { [weak self] _ in
+            self?.playPrev()
+            return .success
+        }
     }
 
     private func fixCurrentHev1Video() {
@@ -1091,6 +1152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         vs.onUnsupported = handleRuntimeFailure
         vs.onFailed = handleRuntimeFailure
+        vs.onAudioMutedFallback = { [weak renderer] in
+            renderer?.overlay?.showOSD("🔇 No PSVR2 headphones — press [A] for Mac audio", duration: 4.5)
+        }
         vs.onPlaybackEnded = { [weak self, weak renderer] in
             guard let self, let renderer else { return }
             if renderer.autoNext && renderer.playlist.count > 1 {
@@ -1134,11 +1198,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 + "\(renderer.config.stereo.label)")
         }
 
-        // Always start playback from the beginning (0:00) instead of resuming from the previous position.
-        ResumeStore.set(nil, for: effectiveURL)
+        // Load optional sidecar .srt / .vtt subtitles
+        renderer.subtitles = SubtitleTrack.loadSidecar(for: effectiveURL)
+
         var bannerSubtitle: String?
         if !effectiveURL.isFileURL {
             bannerSubtitle = "🌐 Streaming"
+        }
+
+        // Resume position (respect reset_resume, bridge resume_seconds, or saved ResumeStore position > 10s)
+        let resumeTarget: Double?
+        if bridgeOverride?.resetResume == true {
+            ResumeStore.set(nil, for: effectiveURL)
+            resumeTarget = nil
+        } else if let explicit = bridgeOverride?.resumeSeconds, explicit > 10 {
+            resumeTarget = explicit
+        } else if let savedPos = ResumeStore.position(for: effectiveURL), savedPos > 10 {
+            resumeTarget = savedPos
+        } else {
+            resumeTarget = nil
+        }
+        if let targetSec = resumeTarget {
+            vs.player.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600),
+                           toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
+            let resumeTag = "↩ Resumed \(FormatHelpers.formatDuration(targetSec))"
+            bannerSubtitle = bannerSubtitle.map { "\($0) · \(resumeTag)" } ?? resumeTag
         }
 
         vs.player.rate = renderer.playbackRate

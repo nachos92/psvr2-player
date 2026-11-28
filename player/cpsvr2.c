@@ -94,6 +94,8 @@ static _Atomic int g_reset_in_flight;
 
 static int g_have_pose;
 static float g_quat[4];
+static float g_imu_quat[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+static int g_have_imu_quat;
 static float g_pos[3];
 static float g_gyro[3];
 static double g_slam_time;
@@ -176,6 +178,33 @@ static int pose_valid(void)
 }
 
 /* Call with g_lock held */
+static int imu_valid(void)
+{
+	return g_have_imu_quat && g_imu_time > 0.0 && (monotonic_s() - g_imu_time) < POSE_STALE_S;
+}
+
+/* Rotate vector v by unit quaternion q (w,x,y,z) */
+static void quat_rotate_vec(const float q[4], const float v[3], float out[3])
+{
+	float tx = 2.0f * (q[2] * v[2] - q[3] * v[1]);
+	float ty = 2.0f * (q[3] * v[0] - q[1] * v[2]);
+	float tz = 2.0f * (q[1] * v[1] - q[2] * v[0]);
+	out[0] = v[0] + q[0] * tx + (q[2] * tz - q[3] * ty);
+	out[1] = v[1] + q[0] * ty + (q[3] * tx - q[1] * tz);
+	out[2] = v[2] + q[0] * tz + (q[1] * ty - q[2] * tx);
+}
+
+static void quat_normalize(float q[4])
+{
+	float len = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+	if (len > 1e-6f) {
+		for (int i = 0; i < 4; i++) {
+			q[i] /= len;
+		}
+	}
+}
+
+/* Call with g_lock held */
 static int status_valid(void)
 {
 	return g_status_time > 0.0 && (monotonic_s() - g_status_time) < POSE_STALE_S;
@@ -243,6 +272,12 @@ static void *slam_thread_fn(void *arg)
 		g_slam_time = monotonic_s();
 		g_slam_vts = rec.vts_ts_us;
 		g_have_pose = 1;
+		/* Keep Dark Room 3DoF fallback aligned to the latest SLAM orientation */
+		g_imu_quat[0] = g_quat[0];
+		g_imu_quat[1] = -g_quat[2];
+		g_imu_quat[2] = -g_quat[1];
+		g_imu_quat[3] = g_quat[3];
+		g_have_imu_quat = 1;
 		pthread_mutex_unlock(&g_lock);
 	}
 	return NULL;
@@ -296,6 +331,44 @@ static void *status_thread_fn(void *arg)
 			s->gyro[1] = DEG_TO_RAD((float)imu.gyro[2] * GYRO_SCALE);
 			s->gyro[2] = -DEG_TO_RAD((float)imu.gyro[0] * GYRO_SCALE);
 			memcpy(g_gyro, s->gyro, sizeof(g_gyro));
+
+			/* Integrate Dark Room 3DoF orientation (gyro + subtle accelerometer tilt correction) */
+			if (!g_have_imu_quat) {
+				g_imu_quat[0] = 1.0f;
+				g_imu_quat[1] = 0.0f;
+				g_imu_quat[2] = 0.0f;
+				g_imu_quat[3] = 0.0f;
+				g_have_imu_quat = 1;
+			}
+			float dq[4];
+			quat_from_gyro(s->gyro, IMU_DT, dq);
+			quat_mul(g_imu_quat, dq, g_imu_quat);
+			float acc_local[3] = {
+				-(float)imu.accel[1],
+				(float)imu.accel[2],
+				-(float)imu.accel[0],
+			};
+			float acc_norm = sqrtf(acc_local[0] * acc_local[0] +
+			                       acc_local[1] * acc_local[1] +
+			                       acc_local[2] * acc_local[2]);
+			/* Apply tilt correction only near 1g (~16384 LSB or ~9.8 m/s^2) when not shaking */
+			if (acc_norm > 100.0f) {
+				acc_local[0] /= acc_norm;
+				acc_local[1] /= acc_norm;
+				acc_local[2] /= acc_norm;
+				float acc_world[3];
+				quat_rotate_vec(g_imu_quat, acc_local, acc_world);
+				/* Cross product with world up (0, 1, 0) gives tilt error axis */
+				float tilt_corr[3] = {
+					acc_world[2] * 0.8f,
+					0.0f,
+					-acc_world[0] * 0.8f,
+				};
+				float dq_corr[4];
+				quat_from_gyro(tilt_corr, IMU_DT, dq_corr);
+				quat_mul(dq_corr, g_imu_quat, g_imu_quat);
+			}
+			quat_normalize(g_imu_quat);
 
 			g_imu_head = (g_imu_head + 1) % IMU_RING_SIZE;
 			if (g_imu_count < IMU_RING_SIZE) {
@@ -524,6 +597,11 @@ static int psvr2_start_locked(void)
 	pthread_mutex_lock(&g_lock);
 	g_have_pose = 0;
 	memset(g_quat, 0, sizeof(g_quat));
+	g_imu_quat[0] = 1.0f;
+	g_imu_quat[1] = 0.0f;
+	g_imu_quat[2] = 0.0f;
+	g_imu_quat[3] = 0.0f;
+	g_have_imu_quat = 0;
 	memset(g_pos, 0, sizeof(g_pos));
 	memset(g_gyro, 0, sizeof(g_gyro));
 	g_slam_time = 0.0;
@@ -696,15 +774,20 @@ int psvr2_restart(void)
 	return ret;
 }
 
-int psvr2_connected(void)
+int psvr2_tracking_mode(void)
 {
 	if (!atomic_load(&g_running)) {
 		return 0;
 	}
 	pthread_mutex_lock(&g_lock);
-	int valid = pose_valid();
+	int mode = pose_valid() ? 1 : (imu_valid() ? 2 : 0);
 	pthread_mutex_unlock(&g_lock);
-	return valid;
+	return mode;
+}
+
+int psvr2_connected(void)
+{
+	return psvr2_tracking_mode() != 0;
 }
 
 int psvr2_get_pose(float quat_wxyz[4], float pos_xyz[3])
@@ -763,9 +846,28 @@ int psvr2_get_predicted_quat(float lookahead_s, float out_wxyz[4])
 	float gyro_snap[3];
 
 	pthread_mutex_lock(&g_lock);
-	if (!pose_valid()) {
+	int have_slam = pose_valid();
+	int have_imu = imu_valid();
+	if (!have_slam && !have_imu) {
 		pthread_mutex_unlock(&g_lock);
 		return 0;
+	}
+	if (!have_slam) {
+		/* Dark Room 3DoF fallback: extrapolate integrated IMU orientation */
+		float imu_quat_snap[4];
+		memcpy(imu_quat_snap, g_imu_quat, sizeof(imu_quat_snap));
+		imu_time = g_imu_time;
+		memcpy(gyro_snap, g_gyro, sizeof(gyro_snap));
+		pthread_mutex_unlock(&g_lock);
+
+		double tail = monotonic_s() - imu_time + (double)lookahead_s;
+		if (tail < 0.0) tail = 0.0;
+		if (tail > 0.1) tail = 0.1;
+		float dq[4];
+		quat_from_gyro(gyro_snap, (float)tail, dq);
+		quat_mul(imu_quat_snap, dq, out_wxyz);
+		quat_normalize(out_wxyz);
+		return 2;
 	}
 	count = g_imu_count;
 	int idx = (g_imu_head - count + IMU_RING_SIZE) % IMU_RING_SIZE;

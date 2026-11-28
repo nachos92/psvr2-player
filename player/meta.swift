@@ -887,6 +887,15 @@ enum LibraryFeedbackStore {
         return bookmarks(for: url)
     }
 
+    static func removeBookmark(at time: Double, label: String, for url: URL) -> [ChapterMarker] {
+        var current = bookmarks(for: url)
+        if let idx = current.firstIndex(where: { abs($0.time - time) < 0.05 && $0.label == label }) {
+            current.remove(at: idx)
+            setBookmarks(current, for: url, fromHeadset: true)
+        }
+        return bookmarks(for: url)
+    }
+
     // Seed from VM launch payload only if the headset does not have newer unsynced edits
     static func seedFromLaunch(url: URL,
                                favorite: Bool?,
@@ -1321,5 +1330,104 @@ enum PlayerBridgeSync {
             return parseTagArray(dict["catalog_tags"] ?? dict["tags"])
         }
         return parseTagArray(json)
+    }
+}
+
+// MARK: - Sidecar Subtitles (.srt / .vtt)
+
+struct SubtitleCue: Equatable {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+enum SubtitleTrack {
+    static func loadSidecar(for videoURL: URL) -> [SubtitleCue] {
+        guard videoURL.isFileURL else { return [] }
+        let dir = videoURL.deletingLastPathComponent()
+        let stem = videoURL.deletingPathExtension().lastPathComponent
+        let candidates = [
+            dir.appendingPathComponent("\(stem).srt"),
+            dir.appendingPathComponent("\(stem).vtt"),
+            dir.appendingPathComponent("\(stem).it.srt"),
+            dir.appendingPathComponent("\(stem).en.srt"),
+            dir.appendingPathComponent("\(stem).it.vtt"),
+            dir.appendingPathComponent("\(stem).en.vtt"),
+        ]
+        for subURL in candidates where FileManager.default.fileExists(atPath: subURL.path) {
+            if let raw = try? String(contentsOf: subURL, encoding: .utf8) {
+                let cues = parse(raw)
+                if !cues.isEmpty {
+                    print("[sub] loaded \(cues.count) cues from \(subURL.lastPathComponent)")
+                    return cues
+                }
+            }
+        }
+        return []
+    }
+
+    static func activeCue(in cues: [SubtitleCue], at time: Double) -> String? {
+        guard !cues.isEmpty, time.isFinite else { return nil }
+        var lo = 0
+        var hi = cues.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let c = cues[mid]
+            if time < c.start {
+                hi = mid - 1
+            } else if time > c.end {
+                lo = mid + 1
+            } else {
+                return c.text
+            }
+        }
+        return nil
+    }
+
+    static func parse(_ raw: String) -> [SubtitleCue] {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let blocks = normalized.components(separatedBy: "\n\n")
+        var cues: [SubtitleCue] = []
+        for block in blocks {
+            let lines = block
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !lines.isEmpty else { continue }
+            if lines[0].uppercased().hasPrefix("WEBVTT") || lines[0].uppercased().hasPrefix("NOTE") {
+                continue
+            }
+            // Find the timestamp line ("HH:MM:SS,mmm --> HH:MM:SS,mmm" or "MM:SS.mmm --> ...")
+            guard let arrowIdx = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            let timeParts = lines[arrowIdx].components(separatedBy: "-->")
+            guard timeParts.count >= 2,
+                  let start = parseTimestamp(timeParts[0]),
+                  let end = parseTimestamp(timeParts[1].components(separatedBy: .whitespaces).first { !$0.isEmpty } ?? ""),
+                  end > start else { continue }
+            let bodyLines = lines[(arrowIdx + 1)...]
+                .joined(separator: "\n")
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !bodyLines.isEmpty else { continue }
+            cues.append(SubtitleCue(start: start, end: end, text: bodyLines))
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    private static func parseTimestamp(_ raw: String) -> Double? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        let parts = clean.components(separatedBy: ":")
+        if parts.count == 3,
+           let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) {
+            return h * 3600 + m * 60 + s
+        }
+        if parts.count == 2,
+           let m = Double(parts[0]), let s = Double(parts[1]) {
+            return m * 60 + s
+        }
+        return nil
     }
 }

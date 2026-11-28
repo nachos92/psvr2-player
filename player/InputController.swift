@@ -262,26 +262,34 @@ final class PlayerView: MTKView {
     private var pendingSeek: (player: AVPlayer, target: CMTime)?
     private var seekGeneration = 0
 
-    private func seek(by seconds: Double) {
+    private func seek(_ p: AVPlayer, to target: CMTime, precise: Bool = false) {
+        pendingSeek = (p, target)
+        seekGeneration += 1
+        let generation = seekGeneration
+        let tolAfter: CMTime = precise ? CMTime(seconds: 0.5, preferredTimescale: 600) : .positiveInfinity
+        p.seek(to: target, toleranceBefore: .zero, toleranceAfter: tolAfter) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.seekGeneration == generation else { return }
+                self.pendingSeek = nil
+            }
+        }
+    }
+
+    func seek(by seconds: Double) {
         guard let p = renderer?.video?.player else { return }
         let base = pendingSeek.flatMap { $0.player === p ? $0.target : nil } ?? p.currentTime()
         var t = base.seconds + seconds
         if let item = p.currentItem, item.duration.isNumeric {
             t = min(t, item.duration.seconds)
         }
-        seek(p, to: CMTime(seconds: max(0, t), preferredTimescale: 600))
+        seek(p, to: CMTime(seconds: max(0, t), preferredTimescale: 600), precise: abs(seconds) <= 30)
     }
 
-    private func seek(_ p: AVPlayer, to target: CMTime) {
-        pendingSeek = (p, target)
-        seekGeneration += 1
-        let generation = seekGeneration
-        p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .positiveInfinity) { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self, self.seekGeneration == generation else { return }
-                self.pendingSeek = nil
-            }
-        }
+    func seekToFraction(_ f: Double) {
+        guard let p = renderer?.video?.player, let item = p.currentItem, item.duration.isNumeric else { return }
+        let clamped = max(0, min(1, f))
+        let target = item.duration.seconds * clamped
+        seek(p, to: CMTime(seconds: target, preferredTimescale: 600), precise: false)
     }
 
     func togglePause() {
@@ -358,7 +366,17 @@ final class PlayerView: MTKView {
         }
         scrollAccum += event.scrollingDeltaY / (event.hasPreciseScrollingDeltas ? 28 : 1)
         while abs(scrollAccum) >= 1 {
-            renderer?.overlay?.scroll(rows: scrollAccum > 0 ? -1 : 1)
+            let step = scrollAccum > 0 ? -1 : 1
+            if renderer?.overlay?.active == true {
+                renderer?.overlay?.scroll(rows: step)
+            } else if renderer?.video != nil {
+                if event.modifierFlags.contains(.shift) {
+                    seek(by: Double(-step) * 5.0)
+                    renderer?.overlay?.showOSD(step < 0 ? "Seek +5 s" : "Seek −5 s")
+                } else {
+                    changeVolume(by: Float(-step) * 0.05)
+                }
+            }
             scrollAccum -= scrollAccum > 0 ? 1 : -1
         }
     }

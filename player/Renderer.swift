@@ -105,9 +105,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     var loopB: Double?
     private var isSeekingLoop = false
 
-    // Chapters (from VM) & user Bookmarks (bidirectional)
+    // Chapters (from VM), user Bookmarks (bidirectional) & Sidecar Subtitles
     var chapters: [ChapterMarker] = []
     var bookmarks: [ChapterMarker] = []
+    var subtitles: [SubtitleCue] = []
+    var subtitlesEnabled: Bool = true
     var allMarkers: [ChapterMarker] {
         (chapters + bookmarks).sorted { $0.time < $1.time }
     }
@@ -329,7 +331,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
     private var trackingWasOK = false
+    private var lastTrackingMode: Int32 = 0
     private var trackingLostShown = false
+    private(set) var currentIPDMm: Int32 = 63
+    private var lastReportedIPD: Int32 = 0
+    private var pendingIPD: Int32 = 0
+    private var pendingIPDSince = 0.0
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
@@ -436,6 +443,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         isSeekingLoop = false
         chapters = []
         bookmarks = []
+        subtitles = []
         autoPaused = false
         pausedByPassthrough = false
         print("[player] stop — file closed")
@@ -568,6 +576,18 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         overlay?.showOSD("🔖 \(lbl)")
         overlay?.redrawSoon()
+        onStateSyncNeeded?()
+    }
+
+    func removeBookmark(at time: Double, label: String) {
+        guard let v = video else { return }
+        bookmarks = LibraryFeedbackStore.removeBookmark(at: time, label: label, for: v.url)
+        let key = PlayerBridgeSync.canonicalKey(for: v.url)
+        for i in playlist.indices where PlayerBridgeSync.canonicalKey(for: playlist[i].url) == key {
+            playlist[i].bookmarks = bookmarks
+        }
+        overlay?.showOSD("Removed bookmark")
+        overlay?.refreshControls()
         onStateSyncNeeded?()
     }
 
@@ -731,6 +751,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         print("[player] theater ambilight glow: \(on ? "on" : "off")")
     }
 
+    func toggleBedFreeRoll() {
+        tracker.freeRollInBedMode.toggle()
+        overlay?.showOSD("Bed Free Roll: \(tracker.freeRollInBedMode ? "ON" : "OFF")")
+        overlay?.redrawSoon()
+        print("[player] bed free roll: \(tracker.freeRollInBedMode ? "on" : "off")")
+    }
+
+    func toggleSubtitles() {
+        subtitlesEnabled.toggle()
+        overlay?.showOSD("Subtitles: \(subtitlesEnabled ? "ON" : "OFF")")
+        overlay?.redrawSoon()
+    }
+
     func resetImageControls() {
         config.blackLevel = 0.0
         config.gamma = 1.0
@@ -782,6 +815,23 @@ final class Renderer: NSObject, MTKViewDelegate {
         let raw = prox == 1
 
         let now = CACurrentMediaTime()
+        if (50...78).contains(ipd) {
+            if lastReportedIPD == 0 {
+                lastReportedIPD = ipd
+                currentIPDMm = ipd
+                pendingIPD = ipd
+                pendingIPDSince = now
+            } else if ipd != pendingIPD {
+                pendingIPD = ipd
+                pendingIPDSince = now
+            } else if ipd != lastReportedIPD, now - pendingIPDSince > 0.12 {
+                lastReportedIPD = ipd
+                currentIPDMm = ipd
+                overlay?.showOSD("↔ IPD: \(ipd) mm", duration: 1.8)
+                print("[usb] IPD dial: \(ipd) mm")
+            }
+        }
+
         if raw != lastProxRaw {
             lastProxRaw = raw
             proxRawSince = now
@@ -947,6 +997,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         let rot = tracker.viewRotation()
         video?.updateSpatialAudio(enabled: config.spatialAudio, yawRad: tracker.currentGazeYawRad)
 
+        if let p = video?.player, subtitlesEnabled, !subtitles.isEmpty {
+            let sub = SubtitleTrack.activeCue(in: subtitles, at: p.currentTime().seconds)
+            overlay?.setSubtitle(sub)
+        } else {
+            overlay?.setSubtitle(nil)
+        }
+
         // Gaze-focused audio in Multi-Screen Wall mode
         if config.projection == .wall, let mainV = video {
             let yaw = tracker.currentGazeYawRad
@@ -967,19 +1024,27 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let gyroW = scanlineEnabled ? tracker.worldAngularVelocity : .zero
 
-        if tracker.connected != trackingWasOK {
-            trackingWasOK = tracker.connected
-            if tracker.connected {
-                if trackingLostShown {
+        let tMode = tracker.trackingMode
+        if tMode != lastTrackingMode {
+            let prev = lastTrackingMode
+            lastTrackingMode = tMode
+            trackingWasOK = (tMode != 0)
+            switch tMode {
+            case 1:
+                if trackingLostShown || prev == 2 {
                     trackingLostShown = false
-                    overlay?.showOSD("Head tracking restored")
+                    overlay?.showOSD(prev == 2 ? "SLAM 6DoF restored" : "Head tracking restored")
                 }
-                print("[usb] tracking: poses are coming in")
-            } else {
+                print("[usb] tracking: SLAM 6DoF active")
+            case 2:
+                trackingLostShown = false
+                overlay?.showOSD("🌙 Dark Room 3DoF (IMU)", duration: 3.5)
+                print("[usb] Dark Room 3DoF fallback active (no SLAM features)")
+            default:
                 trackingLostShown = true
                 overlay?.showOSD("Head tracking lost — check the headset USB cable",
                                  duration: 3600)
-                print("[usb] !!! tracking lost: no SLAM poses (USB unplugged?)")
+                print("[usb] !!! tracking lost: no SLAM or IMU stream (USB unplugged?)")
             }
         }
 
@@ -1008,6 +1073,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             cursorU = -10
             cursorV = -10
         }
+
+        // Adaptive UI panel vergence based on physical IPD dial & scene depth
+        let ipdScale = Float(max(50, min(78, currentIPDMm))) / 63.0
+        let panelEyeDisp = max(0.014, min(0.030, 0.021 * ipdScale - max(0, config.depth) * 0.05))
 
         var uni = ShaderUniforms(
             rot: rot,
@@ -1060,7 +1129,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 wallLeftAspect,
                 wallRightAspect,
                 Float(wallLeftStereo.rawValue),
-                Float(wallRightStereo.rawValue)))
+                Float(wallRightStereo.rawValue)),
+            p11: SIMD4(panelEyeDisp, 0, 0, 0))
 
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&uni, length: MemoryLayout<ShaderUniforms>.stride, index: 0)

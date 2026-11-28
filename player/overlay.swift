@@ -45,6 +45,7 @@ final class UIOverlay {
     static let marginV = Double(PSVR2_UI_MARGIN_V)
 
     private enum PanelMode { case controls, picker, format, queue }
+    private enum QueueTab { case playlist, markers }
 
     private enum ButtonStyle {
         case normal, primary, accent, danger, star(Int), favorite, tag(Bool)
@@ -72,12 +73,13 @@ final class UIOverlay {
         case toggleFlip, fovDown, fovUp
         case cycleSpeed
         // Comfort & NSFW controls
-        case toggleLoop, addBookmark, nextMarker, toggleFavorite
-        case depthDown, depthUp, cycleZoom, cycleBedPitch, toggleSpatial, cycleSharpness
+        case toggleLoop, addBookmark, nextMarker, toggleFavorite, openFiles
+        case depthDown, depthUp, cycleZoom, cycleBedPitch, toggleBedFreeRoll, toggleSpatial, cycleSharpness
         case cycleBlackLevel, cycleGamma, cycleSaturation, toggleAmbilight, resetImageControls
         // Queue / Library / Rating / Tags panel
         case showQueue, queueDone, queueUp, queueDown, queueNext, queueRandom, toggleAutoNext
-        case setRating(Int), queueSelectPlaylist(Int), queueSelectMarker(Int)
+        case queueTabPlaylist, queueTabMarkers
+        case setRating(Int), queueSelectPlaylist(Int), queueSelectMarker(Int), queueDeleteBookmark(Int)
         case toggleTag(String), tagsPrevPage, tagsNextPage
     }
 
@@ -112,11 +114,13 @@ final class UIOverlay {
 
     weak var renderer: Renderer?
     var onOpenFile: ((URL) -> Void)?
+    var onLiveScrub: ((Double) -> Void)?
     // true — window on top of everything (normal mode), false — lower it
     // so the system access dialog doesn't end up under our window
     var onWindowLevelRequest: ((Bool) -> Void)?
 
     private var mode = PanelMode.controls
+    private var queueTab = QueueTab.playlist
     private var buttons: [Button] = []
     private var pickerDir = FileManager.default.homeDirectoryForCurrentUser
     private var pickerEntries: [PickerEntry] = []
@@ -162,16 +166,22 @@ final class UIOverlay {
     private var lastHovered: Int = -1
 
     // Timeline knob dragging: while LMB is held, the cursor position sets
-    // the target fraction; the seek itself runs on release
+    // the target fraction; live scrub + thumbnail preview update throttled
     private var scrubbing = false
     private var scrubFraction = 0.0
+    private var lastLiveScrubTime = 0.0
+    private var previewThumb: CGImage?
+    private var previewThumbBucket = -1
+    private var previewThumbTask: Task<Void, Never>?
+    private var previewThumbURL: URL?
 
-    // Popup indicator (e.g. volume) & dissolving video info banner: shown even without the panel
+    // Popup indicator (e.g. volume), dissolving video info banner, and 3D subtitles
     private var osdText: String?
     private var bannerInfo: VideoBannerInfo?
     private var osdFadeStart = 0.0
     private var osdUntil = 0.0
     private var osdDirty = false
+    private var subtitleText: String?
     private var needsMipmapGen = false
 
     func takeNeedsMipmapGeneration() -> Bool {
@@ -182,8 +192,17 @@ final class UIOverlay {
 
     private var osdActive: Bool { osdUntil > CACurrentMediaTime() }
 
-    // What the shader should show: the panel and/or the OSD plate
-    var displayVisible: Bool { active || osdActive }
+    // What the shader should show: the panel, the OSD plate, and/or active subtitles
+    var displayVisible: Bool { active || osdActive || subtitleText != nil }
+
+    func setSubtitle(_ text: String?) {
+        let clean = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (clean?.isEmpty == false) ? clean : nil
+        guard normalized != subtitleText else { return }
+        subtitleText = normalized
+        osdDirty = true
+        redrawSoon()
+    }
 
     // Remove the plate immediately (entering camera mode — image without UI)
     func clearOSD() {
@@ -307,10 +326,15 @@ final class UIOverlay {
             }, action: .showQueue),
         ]
 
-        // Direct 1..5 Star Rating + Favorite pills right in the header bar
+        // Direct 1..5 Star Rating + Favorite pills + non-destructive Files button in the header bar
         let starW = 48.0, starGap = 6.0, starY = 440.0, starH = 50.0
         let centerRight = Self.centerX + Double(Self.centerW)
         let starsStartX = centerRight - 24.0 - 70.0 - 10.0 - (5.0 * starW + 4.0 * starGap)
+        let filesW = 116.0
+        list.append(Button(
+            rect: CGRect(x: starsStartX - filesW - 10.0, y: starY, width: filesW, height: starH),
+            label: { "📂 Files" },
+            action: .openFiles))
         for s in 1...5 {
             let x = starsStartX + Double(s - 1) * (starW + starGap)
             list.append(Button(
@@ -463,6 +487,7 @@ final class UIOverlay {
             ("Depth+", .depthUp, false),
             (String(format: "Z %.2g×", cfg?.zoom ?? 1.0), .cycleZoom, (cfg?.zoom ?? 1.0) > 1.01),
             (String(format: "Bed %.0f°", cfg?.pitchDeg ?? 0), .cycleBedPitch, abs(cfg?.pitchDeg ?? 0) > 1),
+            ((renderer?.tracker.freeRollInBedMode ?? false) ? "Roll:Free" : "Roll:Lock", .toggleBedFreeRoll, renderer?.tracker.freeRollInBedMode ?? false),
             ((cfg?.spatialAudio ?? false) ? "Spatial:On" : "Spatial", .toggleSpatial, cfg?.spatialAudio ?? false),
         ])
         addRow(4, label: { [weak self] in
@@ -498,29 +523,63 @@ final class UIOverlay {
         formatLabels.removeAll()
         let x0 = Self.centerX + 24.0, w = Double(Self.centerW) - 48.0, gap = 10.0
 
-        // Top row: 5 stars + Favorite
-        let currentStars = renderer?.video.map { LibraryFeedbackStore.rating(for: $0.url) } ?? 0
-        let isFav = renderer?.video.map { LibraryFeedbackStore.isFavorite(for: $0.url) } ?? false
-        let topCount = 6.0
-        let topW = (w - (topCount - 1) * gap) / topCount
-        let topY = Double(Self.texH) - 122.0
-        for s in 1...5 {
-            buttons.append(Button(
-                rect: CGRect(x: x0 + Double(s - 1) * (topW + gap), y: topY, width: topW, height: 54),
-                label: { s <= currentStars ? "★\(s)" : "☆\(s)" },
-                action: .setRating(s),
-                highlighted: s <= currentStars))
-        }
-        buttons.append(Button(
-            rect: CGRect(x: x0 + 5 * (topW + gap), y: topY, width: topW, height: 54),
-            label: { isFav ? "❤️ Fav" : "🤍 Fav" },
-            action: .toggleFavorite,
-            highlighted: isFav))
-
-        // Middle list: Playlist queue if present, otherwise Chapters & Bookmarks of current video
         let pl = renderer?.playlist ?? []
         let markers = renderer?.allMarkers ?? []
-        let totalRows = !pl.isEmpty ? pl.count : markers.count
+        if pl.isEmpty {
+            queueTab = .markers
+        }
+        let showPlaylist = (queueTab == .playlist) && !pl.isEmpty
+
+        // Top row: Tab switches (when playlist exists) + 5 stars + Favorite
+        let currentStars = renderer?.video.map { LibraryFeedbackStore.rating(for: $0.url) } ?? 0
+        let isFav = renderer?.video.map { LibraryFeedbackStore.isFavorite(for: $0.url) } ?? false
+        let topY = Double(Self.texH) - 122.0
+        if !pl.isEmpty {
+            let tabW = 148.0
+            buttons.append(Button(
+                rect: CGRect(x: x0, y: topY, width: tabW, height: 54),
+                label: { "📋 Queue (\(pl.count))" },
+                action: .queueTabPlaylist,
+                highlighted: showPlaylist))
+            buttons.append(Button(
+                rect: CGRect(x: x0 + tabW + gap, y: topY, width: tabW, height: 54),
+                label: { "🔖 Marks (\(markers.count))" },
+                action: .queueTabMarkers,
+                highlighted: !showPlaylist))
+            let remX = x0 + 2 * (tabW + gap)
+            let remW = (x0 + w) - remX
+            let topW = (remW - 5.0 * gap) / 6.0
+            for s in 1...5 {
+                buttons.append(Button(
+                    rect: CGRect(x: remX + Double(s - 1) * (topW + gap), y: topY, width: topW, height: 54),
+                    label: { s <= currentStars ? "★\(s)" : "☆\(s)" },
+                    action: .setRating(s),
+                    highlighted: s <= currentStars))
+            }
+            buttons.append(Button(
+                rect: CGRect(x: remX + 5 * (topW + gap), y: topY, width: topW, height: 54),
+                label: { isFav ? "❤️" : "🤍" },
+                action: .toggleFavorite,
+                highlighted: isFav))
+        } else {
+            let topCount = 6.0
+            let topW = (w - (topCount - 1) * gap) / topCount
+            for s in 1...5 {
+                buttons.append(Button(
+                    rect: CGRect(x: x0 + Double(s - 1) * (topW + gap), y: topY, width: topW, height: 54),
+                    label: { s <= currentStars ? "★\(s)" : "☆\(s)" },
+                    action: .setRating(s),
+                    highlighted: s <= currentStars))
+            }
+            buttons.append(Button(
+                rect: CGRect(x: x0 + 5 * (topW + gap), y: topY, width: topW, height: 54),
+                label: { isFav ? "❤️ Fav" : "🤍 Fav" },
+                action: .toggleFavorite,
+                highlighted: isFav))
+        }
+
+        // Middle list: Playlist queue or Chapters & Bookmarks of current video
+        let totalRows = showPlaylist ? pl.count : markers.count
         let maxScroll = max(0, totalRows - queueRows)
         queueScroll = max(0, min(maxScroll, queueScroll))
 
@@ -529,7 +588,7 @@ final class UIOverlay {
             let idx = queueScroll + i
             guard idx < totalRows else { break }
             let y = topY - 12.0 - Double(i + 1) * rowH - Double(i) * rowGap
-            if !pl.isEmpty {
+            if showPlaylist {
                 let entry = pl[idx]
                 let isCur = idx == (renderer?.playlistIndex ?? -1)
                 let liveFav = LibraryFeedbackStore.isFavorite(for: entry.url) || entry.favorite
@@ -546,10 +605,19 @@ final class UIOverlay {
                 let m = markers[idx]
                 let ts = FormatHelpers.formatDuration(m.time)
                 let icon = m.isBookmark ? "🔖 " : "🎬 "
+                let delW = m.isBookmark ? 54.0 : 0.0
+                let rowW = m.isBookmark ? (w - delW - 8.0) : w
                 buttons.append(Button(
-                    rect: CGRect(x: x0, y: y, width: w, height: rowH),
-                    label: { "\(icon)\(ts) — \(String(m.label.prefix(40)))" },
+                    rect: CGRect(x: x0, y: y, width: rowW, height: rowH),
+                    label: { "\(icon)\(ts) — \(String(m.label.prefix(38)))" },
                     action: .queueSelectMarker(idx)))
+                if m.isBookmark {
+                    buttons.append(Button(
+                        rect: CGRect(x: x0 + rowW + 8.0, y: y, width: delW, height: rowH),
+                        label: { "✕" },
+                        action: .queueDeleteBookmark(idx),
+                        style: .danger))
+                }
             }
         }
 
@@ -780,7 +848,8 @@ final class UIOverlay {
         }
         if mode == .queue {
             markActivity()
-            let count = !(renderer?.playlist.isEmpty ?? true)
+            let showPl = (queueTab == .playlist) && !(renderer?.playlist.isEmpty ?? true)
+            let count = showPl
                 ? (renderer?.playlist.count ?? 0)
                 : (renderer?.allMarkers.count ?? 0)
             queueScroll = max(0, min(max(0, count - queueRows), queueScroll + rows))
@@ -912,6 +981,11 @@ final class UIOverlay {
         if scrubbing {
             scrubFraction = timelineFraction()
             maxAge = 1.0 / 30
+            let now = CACurrentMediaTime()
+            if now - lastLiveScrubTime >= 0.16 {
+                lastLiveScrubTime = now
+                onLiveScrub?(scrubFraction)
+            }
         } else if hovered >= 0, case .timeline = buttons[hovered].action {
             maxAge = 1.0 / 30
         }
@@ -1121,6 +1195,9 @@ final class UIOverlay {
             renderer?.toggleFavorite()
             if mode == .queue { buildQueueButtons() } else { buildControlButtons() }
             redrawSoon()
+        case .openFiles:
+            openPicker()
+            redrawSoon()
         case .depthDown:
             if let r = renderer, r.video != nil, r.config.stereo != .mono {
                 r.config.depth -= 0.005
@@ -1141,6 +1218,10 @@ final class UIOverlay {
             redrawSoon()
         case .cycleBedPitch:
             renderer?.cycleBedPitch()
+            buildFormatButtons()
+            redrawSoon()
+        case .toggleBedFreeRoll:
+            renderer?.toggleBedFreeRoll()
             buildFormatButtons()
             redrawSoon()
         case .toggleSpatial:
@@ -1187,10 +1268,21 @@ final class UIOverlay {
             buildQueueButtons()
             redrawSoon()
         case .queueDown:
-            let count = !(renderer?.playlist.isEmpty ?? true)
+            let showPl = (queueTab == .playlist) && !(renderer?.playlist.isEmpty ?? true)
+            let count = showPl
                 ? (renderer?.playlist.count ?? 0)
                 : (renderer?.allMarkers.count ?? 0)
             queueScroll = min(max(0, count - queueRows), queueScroll + queueRows)
+            buildQueueButtons()
+            redrawSoon()
+        case .queueTabPlaylist:
+            queueTab = .playlist
+            queueScroll = 0
+            buildQueueButtons()
+            redrawSoon()
+        case .queueTabMarkers:
+            queueTab = .markers
+            queueScroll = 0
             buildQueueButtons()
             redrawSoon()
         case .queueNext:
@@ -1242,6 +1334,15 @@ final class UIOverlay {
                        toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
                 showOSD("\(m.isBookmark ? "🔖" : "▶") \(m.label)")
                 redrawSoon()
+            }
+        case .queueDeleteBookmark(let idx):
+            if let markers = renderer?.allMarkers, idx >= 0, idx < markers.count {
+                let m = markers[idx]
+                if m.isBookmark {
+                    renderer?.removeBookmark(at: m.time, label: m.label)
+                    buildQueueButtons()
+                    redrawSoon()
+                }
             }
         case .timeline:
             guard durationSeconds() != nil else { return nil }
@@ -1337,9 +1438,10 @@ final class UIOverlay {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = graphicsContext
 
-        // Panel hidden: draw only the OSD / video banner plate on a transparent background
+        // Panel hidden: draw only the OSD / video banner / subtitle plates on a transparent background
         if !active {
             drawOSDIfNeeded(ctx)
+            drawSubtitleIfNeeded(ctx)
             NSGraphicsContext.restoreGraphicsState()
             ctx.restoreGState()
             upload(ctx)
@@ -1511,11 +1613,11 @@ final class UIOverlay {
         let topRect = CGRect(x: Self.centerX + 24, y: Double(Self.texH) - 68, width: Double(Self.centerW) - 48, height: 48)
         switch mode {
         case .controls:
-            let headerLeft = CGRect(x: Self.centerX + 24, y: 440, width: 604, height: 50)
+            let headerLeft = CGRect(x: Self.centerX + 24, y: 440, width: 465, height: 50)
             if let player = renderer?.video?.player, let item = player.currentItem {
                 let progress = "\(timeString(player.currentTime())) / \(timeString(item.duration))"
-                let title = renderer?.currentTitle.map { String($0.prefix(34)) } ?? ""
-                drawText("\(progress)  ·  \(title)", in: headerLeft, size: 24,
+                let title = renderer?.currentTitle.map { String($0.prefix(24)) } ?? ""
+                drawText("\(progress)  ·  \(title)", in: headerLeft, size: 23,
                          color: NSColor(calibratedRed: 0.93, green: 0.96, blue: 1.0, alpha: 1.0),
                          centered: false)
             } else {
@@ -1660,10 +1762,11 @@ final class UIOverlay {
         ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fillEllipse(in: CGRect(x: knobX - 14, y: track.midY - 14, width: 28, height: 28))
 
-        // Time plate at the cursor position (while dragging — at the grab point)
+        // Time plate + live thumbnail preview at the cursor position
         if showPreview {
             let f = scrubbing ? scrubFraction : timelineFraction()
             let targetSec = dur * f
+            requestTimelinePreview(at: targetSec, duration: dur)
             var text = timeString(CMTime(seconds: targetSec, preferredTimescale: 600))
             if let near = renderer?.allMarkers.min(by: { abs($0.time - targetSec) < abs($1.time - targetSec) }),
                abs(near.time - targetSec) <= max(5.0, dur * 0.02) {
@@ -1675,11 +1778,95 @@ final class UIOverlay {
                          rect.maxX - plateW / 2)
             let plate = CGRect(x: cx - plateW / 2, y: rect.maxY - plateH,
                                width: plateW, height: plateH)
+            if let thumb = previewThumb, previewThumbURL == renderer?.video?.url {
+                let tw = 148.0, th = 84.0
+                let tx = min(max(cx - tw / 2, rect.minX), rect.maxX - tw)
+                let thumbBox = CGRect(x: tx, y: plate.maxY + 6, width: tw, height: th)
+                ctx.saveGState()
+                let tPath = CGPath(roundedRect: thumbBox, cornerWidth: 10, cornerHeight: 10, transform: nil)
+                ctx.addPath(tPath)
+                ctx.clip()
+                ctx.draw(thumb, in: thumbBox)
+                ctx.restoreGState()
+                ctx.addPath(tPath)
+                ctx.setStrokeColor(CGColor(red: 0.65, green: 0.78, blue: 1.0, alpha: 0.85))
+                ctx.setLineWidth(1.5)
+                ctx.strokePath()
+            }
             ctx.addPath(CGPath(roundedRect: plate, cornerWidth: 10, cornerHeight: 10, transform: nil))
             ctx.setFillColor(CGColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.95))
             ctx.fillPath()
             drawText(text, in: plate, size: 22, color: .white)
         }
+    }
+
+    private func requestTimelinePreview(at seconds: Double, duration: Double) {
+        guard let url = renderer?.video?.url, url.isFileURL, duration > 0 else { return }
+        let bucket = Int((seconds / max(1.0, duration / 120.0)).rounded())
+        if previewThumbURL != url {
+            previewThumbURL = url
+            previewThumb = nil
+            previewThumbBucket = -1
+        }
+        guard bucket != previewThumbBucket else { return }
+        previewThumbBucket = bucket
+        previewThumbTask?.cancel()
+        let isSBS = renderer?.config.stereo == .sbs
+        previewThumbTask = Task.detached(priority: .utility) { [weak self] in
+            let asset = AVURLAsset(url: url)
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 320, height: 180)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 1.0, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 1.0, preferredTimescale: 600)
+            let t = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+            guard !Task.isCancelled, let rawImg = try? await gen.image(at: t).image else { return }
+            let finalImg: CGImage
+            if isSBS && rawImg.width > rawImg.height {
+                finalImg = rawImg.cropping(to: CGRect(x: 0, y: 0, width: rawImg.width / 2, height: rawImg.height)) ?? rawImg
+            } else {
+                finalImg = rawImg
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.previewThumbURL == url, !Task.isCancelled else { return }
+                self.previewThumb = finalImg
+                self.redrawSoon()
+            }
+        }
+    }
+
+    private func drawSubtitleIfNeeded(_ ctx: CGContext) {
+        guard let text = subtitleText, !text.isEmpty else { return }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 28, weight: .semibold),
+        ]
+        let lines = text.components(separatedBy: "\n").prefix(2)
+        let joined = lines.joined(separator: "\n")
+        let sz = (joined as NSString).boundingRect(
+            with: CGSize(width: Double(Self.centerW) - 120, height: 110),
+            options: [.usesLineFragmentOrigin], attributes: attrs).size
+        let boxW = min(Double(Self.centerW) - 80, max(280.0, Double(sz.width) + 48))
+        let boxH = max(54.0, Double(sz.height) + 24)
+        let rect = CGRect(x: (Double(Self.texW) - boxW) / 2, y: 20, width: boxW, height: boxH)
+        let path = CGPath(roundedRect: rect, cornerWidth: 16, cornerHeight: 16, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(CGColor(red: 0.03, green: 0.04, blue: 0.08, alpha: 0.82))
+        ctx.fillPath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.14))
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+        let pStyle = NSMutableParagraphStyle()
+        pStyle.alignment = .center
+        pStyle.lineSpacing = 3
+        let drawAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 28, weight: .semibold),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: pStyle,
+        ]
+        let str = NSAttributedString(string: joined, attributes: drawAttrs)
+        let drawRect = CGRect(x: rect.minX + 16, y: rect.midY - sz.height / 2, width: rect.width - 32, height: sz.height + 6)
+        str.draw(in: drawRect)
     }
 
     // Video file row in the list: thumbnail, name, duration and resolution,

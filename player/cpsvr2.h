@@ -25,10 +25,12 @@ int psvr2_link_lost(void);
  * off the main/render thread. Returns 0 on success. */
 int psvr2_restart(void);
 
-/* 1 — the headset is connected and poses are coming in. Here and in the pose
- * getters below a pose older than 0.5 s counts as invalid: the stream is dead
- * (USB unplugged). */
+/* 1 — the headset is connected and poses are coming in (SLAM 6DoF or IMU 3DoF fallback).
+ * Here and in the pose getters below a stream older than 0.5 s counts as invalid (USB unplugged). */
 int psvr2_connected(void);
+
+/* 0 — disconnected/stale, 1 — SLAM 6DoF active, 2 — Dark Room 3DoF (IMU+accel fallback). */
+int psvr2_tracking_mode(void);
 
 /* Last raw SLAM quaternion and position.
  * quat_wxyz: w, x, y, z as in the USB packet; pos_xyz: meters. Returns 1 if the pose is valid. */
@@ -44,9 +46,11 @@ int psvr2_get_motion(float gyro_radps[3], double *slam_age_s);
 
 /* Predicted quaternion: the last SLAM pose, integrated forward with all
  * IMU samples after it (by shared VTS timestamps) plus extrapolation
- * lookahead_s ahead. The quaternion is ALREADY in Monado-mapped axes
- * (x-right, y-up, -z-forward before the 90-degree correction); no remap
- * needed in the caller. Returns 1 if the pose is valid. */
+ * lookahead_s ahead. Falls back to 3DoF IMU complementary filter if SLAM
+ * loses visual features (e.g. dark room). The quaternion is ALREADY in
+ * Monado-mapped axes (x-right, y-up, -z-forward before the 90-degree
+ * correction); no remap needed in the caller.
+ * Returns 1 for SLAM 6DoF, 2 for Dark Room 3DoF, 0 if invalid. */
 int psvr2_get_predicted_quat(float lookahead_s, float out_wxyz[4]);
 
 /* Fn button on the headset: 1 — pressed, 0 — released or disconnected/stale. */

@@ -39,6 +39,7 @@ struct ShaderUniforms {
     float4 p8;         // x: passthrough zoom, y: passthrough opacity (0..1), z: sweet-spot CAS sharpness (0..1), w: transfer func (0=SDR,1=PQ,2=HLG)
     float4 p9;         // x: blackLevel (OLED Mura Guard 0..0.06), y: gamma (0.75..1.35), z: saturation (0.5..1.5), w: ambilight (0..1)
     float4 p10;        // x: wallLeft aspect, y: wallRight aspect, z: wallLeft stereo, w: wallRight stereo
+    float4 p11;        // x: UI panelEyeDisp (vergence), yzw: reserved
 };
 
 #endif

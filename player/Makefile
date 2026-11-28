@@ -31,7 +31,7 @@ psvr2player: $(SWIFT_SRCS) $(C_OBJS) $(HEADERS)
 	swiftc $(SWIFT_FLAGS) -import-objc-header cpsvr2.h $(SWIFT_SRCS) $(C_OBJS) \
 		$(LIBUSB_LDFLAGS) \
 		-framework AppKit -framework Metal -framework MetalKit \
-		-framework AVFoundation -framework CoreAudio -framework CoreVideo -framework MediaToolbox \
+		-framework AVFoundation -framework CoreAudio -framework CoreVideo -framework MediaToolbox -framework MediaPlayer \
 		-o $@
 
 # The bundle is needed for more than launching from Finder: without Info.plist

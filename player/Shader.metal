@@ -680,7 +680,8 @@ fragment float4 fs_main(VSOut in [[stage_in]],
         wDir = normalize(wDir + cross(gyroW, wDir) * rowTime);
         float3 pDir = (uni.panelInv * float4(wDir, 0.0)).xyz;
         if (pDir.z < -1e-3) {
-            float disp = eye == 0 ? PANEL_EYE_DISP : -PANEL_EYE_DISP;
+            float panelDisp = uni.p11.x > 0.001 ? uni.p11.x : PANEL_EYE_DISP;
+            float disp = eye == 0 ? panelDisp : -panelDisp;
             float2 pc = uni.p3.xy;
             float2 ph = uni.p3.zw;
             float pu = (pDir.x / -pDir.z - disp - pc.x) / (2.0 * ph.x) + 0.5;

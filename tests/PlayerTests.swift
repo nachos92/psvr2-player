@@ -268,6 +268,29 @@ struct TestRunner {
             check(lib.makeFunction(name: "fs_main") != nil, "fs_main compiled in Metal library")
         }
 
+        // 12. Sidecar Subtitles (.srt / .vtt) & removeBookmark
+        let srtSample = """
+        1
+        00:00:01,500 --> 00:00:04,000
+        <i>Hello</i> VR World
+
+        2
+        00:00:05.000 --> 00:00:07.500
+        Second line
+        """
+        let cues = SubtitleTrack.parse(srtSample)
+        check(cues.count == 2, "SubtitleTrack parses 2 cues")
+        check(SubtitleTrack.activeCue(in: cues, at: 2.0) == "Hello VR World", "activeCue strips HTML tags and matches time")
+        check(SubtitleTrack.activeCue(in: cues, at: 4.5) == nil, "activeCue returns nil in gap")
+
+        let bmClip = tmpDir.appendingPathComponent("bm_clip.mp4")
+        try Data("bm".utf8).write(to: bmClip)
+        _ = LibraryFeedbackStore.addBookmark(at: 12.0, label: "Mark A", for: bmClip)
+        _ = LibraryFeedbackStore.addBookmark(at: 45.0, label: "Mark B", for: bmClip)
+        check(LibraryFeedbackStore.bookmarks(for: bmClip).count == 2, "2 bookmarks added")
+        let remaining = LibraryFeedbackStore.removeBookmark(at: 12.0, label: "Mark A", for: bmClip)
+        check(remaining.count == 1 && remaining.first?.label == "Mark B", "removeBookmark deletes matching bookmark")
+
         print("Swift unit tests passed!")
     }
 }
