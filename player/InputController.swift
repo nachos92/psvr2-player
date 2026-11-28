@@ -59,6 +59,19 @@ enum KeyCode {
 final class PlayerView: MTKView {
     var renderer: Renderer?
 
+    private static let invisibleCursor: NSCursor = {
+        let img = NSImage(size: NSSize(width: 1, height: 1))
+        return NSCursor(image: img, hotSpot: .zero)
+    }()
+
+    override func resetCursorRects() {
+        if renderer?.overlay?.captureEnabled == true {
+            addCursorRect(bounds, cursor: Self.invisibleCursor)
+        } else {
+            super.resetCursorRects()
+        }
+    }
+
     override var acceptsFirstResponder: Bool { true }
     // Clicks on the non-key headset window (the key window is the remote on the monitor)
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }

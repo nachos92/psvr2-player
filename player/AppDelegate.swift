@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var renderer: Renderer!
     var keyMonitor: Any?
     var rightDragMonitor: Any?
+    var mouseCaptureMonitor: Any?
     var screenObserver: NSObjectProtocol?
     var cvLink: CVDisplayLink?
     var headsetDisplayID: CGDirectDisplayID = 0
@@ -266,6 +267,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         rightDragMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDragged) { event in
             view.rightMouseDragged(with: event)
+            return nil
+        }
+        mouseCaptureMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseUp, .scrollWheel]
+        ) { [weak self] event in
+            guard let self,
+                  let ov = self.renderer?.overlay,
+                  ov.mouseCaptured, ov.active else {
+                return event
+            }
+            switch event.type {
+            case .leftMouseDown:
+                view.mouseDown(with: event)
+            case .leftMouseUp:
+                view.mouseUp(with: event)
+            case .scrollWheel:
+                view.scrollWheel(with: event)
+            default:
+                return event
+            }
             return nil
         }
 
@@ -1158,6 +1179,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let rightDragMonitor {
             NSEvent.removeMonitor(rightDragMonitor)
             self.rightDragMonitor = nil
+        }
+        if let mouseCaptureMonitor {
+            NSEvent.removeMonitor(mouseCaptureMonitor)
+            self.mouseCaptureMonitor = nil
         }
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)

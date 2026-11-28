@@ -447,7 +447,7 @@ fragment float4 fs_main(VSOut in [[stage_in]],
                         texture2d<float> wallRCbCr [[texture(8)]],
                         texture2d<float> envTex [[texture(9)]]) {
     constexpr sampler smp(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    constexpr sampler uiSmp(mag_filter::linear, min_filter::linear, mip_filter::linear, max_anisotropy: 4, address::clamp_to_edge);
+    constexpr sampler uiSmp(mag_filter::linear, min_filter::linear, mip_filter::linear, max_anisotropy(4), address::clamp_to_edge);
 
     bool hasVideo = uni.p4.x > 0.5;
     bool fullRange = uni.p4.y > 0.5;

@@ -97,6 +97,7 @@ final class UIOverlay {
 
     private(set) var texture: MTLTexture
     private(set) var active = false
+    private(set) var mouseCaptured = false
 
     // Virtual cursor in panel texture coordinates: u right, v down, 0..1
     private(set) var cursorU: Double = 0.5
@@ -146,7 +147,6 @@ final class UIOverlay {
     private var loading = false
     private var loadStarted = 0.0
     private var loadToken = 0
-    private var mouseCaptured = false
     private var releasedForDialog = false
     // Headset on the head (proximity sensor): headset off means normal work
     // at the Mac — don't touch the mouse and don't wake the panel
@@ -935,8 +935,16 @@ final class UIOverlay {
         guard captureEnabled, hmdWorn, !mouseCaptured else { return }
         mouseCaptured = true
         savedMousePos = CGEvent(source: nil)?.location
-        if let warp = warpPoint {
-            CGWarpMouseCursorPosition(warp)
+        // Keep the physical macOS cursor on the desktop monitor (never warp it onto the headset display)
+        // so macOS never renders a stray arrow cursor inside the VR viewport.
+        if let deskRect = desktopScreenRect {
+            if let cur = savedMousePos, deskRect.contains(cur) {
+                // Already on the desktop monitor — leave it in place before disassociating
+            } else if let deskPt = desktopWarpPoint {
+                CGWarpMouseCursorPosition(deskPt)
+            }
+        } else if let deskPt = desktopWarpPoint {
+            CGWarpMouseCursorPosition(deskPt)
         }
         CGAssociateMouseAndMouseCursorPosition(0)
         NSCursor.hide()
