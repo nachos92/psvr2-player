@@ -179,6 +179,7 @@ final class RemoteControlWindow {
     private var remotePassthroughButton: RemoteButton?
     private var remoteFavButton: RemoteButton?
     private var remoteFixHev1Button: RemoteButton?
+    private var pendingHev1FixURL: URL?
     private var remoteStarButtons: [RemoteButton] = []
     private var logTextView: NSTextView?
     private var logScrollView: NSScrollView?
@@ -766,6 +767,16 @@ final class RemoteControlWindow {
         remoteFixHev1Button?.title = busy ? "⏳ Fixing…" : "🔧 Fix hev1 → hvc1"
     }
 
+    func setPendingHev1FixURL(_ url: URL?) {
+        pendingHev1FixURL = url
+        if let url {
+            remoteFixHev1Button?.isHidden = false
+            remoteFixHev1Button?.title = "🔧 Fix hev1 (\(url.lastPathComponent.prefix(18)))"
+        } else {
+            remoteFixHev1Button?.title = "🔧 Fix hev1 → hvc1"
+        }
+    }
+
     func refreshFnModeTitle() {
         let short = FnButtonModeStore.current.shortLabel
         fnModeButton?.title = short
@@ -799,7 +810,8 @@ final class RemoteControlWindow {
                     : (r.ctrlPeekActive ? "👁 PEEK \(Int((PeekOpacityStore.current * 100).rounded()))%" : (paused ? "❚❚ PAUSE" : "▶ PLAY"))
             }
             set("heroPos", "\(stateBadge)   \(pos) / \(dur)")
-            remoteFixHev1Button?.isHidden = (v.unsupportedCodec != "hev1" || !v.url.isFileURL)
+            let canFixCurrent = (v.unsupportedCodec == "hev1" && v.url.isFileURL)
+            remoteFixHev1Button?.isHidden = !(canFixCurrent || pendingHev1FixURL != nil)
             remotePlayButton?.title = paused ? "▶ Play" : "❚❚ Pause"
 
             let stars = LibraryFeedbackStore.rating(for: v.url)
@@ -835,7 +847,7 @@ final class RemoteControlWindow {
             set("heroTitle", "File Picker open in headset")
             set("heroPos", (r.passthrough?.active == true) ? "👁 PASSTHROUGH" : "Waiting for video")
             set("heroRating", "")
-            remoteFixHev1Button?.isHidden = true
+            remoteFixHev1Button?.isHidden = (pendingHev1FixURL == nil)
             remotePlayButton?.title = "⏯ Play/Pause"
             for btn in remoteStarButtons {
                 btn.title = "☆ \(btn.tag)"
@@ -886,7 +898,18 @@ final class RemoteControlWindow {
         } else {
             focusModeButton?.setColors(bg: Self.ptOffBg, border: Self.ptOffBorder)
         }
-        set("bright", "\(r.sharpnessMode.label) · \(Int((HeadsetBrightness.value * 100).rounded()))%")
+        let hdrBadge: String
+        if let tf = r.video?.transferFunction, tf == 1 {
+            hdrBadge = " · HDR10"
+        } else if let tf = r.video?.transferFunction, tf == 2 {
+            hdrBadge = " · HLG"
+        } else if r.video?.bt2020 == true {
+            hdrBadge = " · BT.2020"
+        } else {
+            hdrBadge = ""
+        }
+        let blkTag = r.config.blackLevel > 0.005 ? " · Blk:\(r.blackLevelLabel)" : ""
+        set("bright", "\(r.sharpnessMode.label) · \(Int((HeadsetBrightness.value * 100).rounded()))%\(hdrBadge)\(blkTag)")
         set("track", "\(r.tracker.connected ? "SLAM OK" : "NO USB") · \(Int(r.panelHz)) Hz")
     }
 }

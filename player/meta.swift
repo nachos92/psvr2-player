@@ -486,6 +486,31 @@ enum SharpnessStore {
     }
 }
 
+// MARK: - Theater Ambilight / Anti-Glare Glow (Cinema 2D & Multi-Wall)
+
+enum AmbilightStore {
+    private static let key = "theaterAmbilight"
+
+    static var enabled: Bool {
+        get {
+            guard let obj = UserDefaults.standard.object(forKey: key) as? NSNumber else {
+                return true
+            }
+            return obj.boolValue
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: key)
+        }
+    }
+
+    @discardableResult
+    static func toggle() -> Bool {
+        let next = !enabled
+        enabled = next
+        return next
+    }
+}
+
 // MARK: - Manual format memory
 
 // The format the user picked by hand for a file (projection, stereo layout,
@@ -522,6 +547,9 @@ enum FormatStore {
         if let zoom = e["zoom"], zoom.isFinite { cfg.zoom = Float(zoom) }
         if let pitch = e["pitch_deg"], pitch.isFinite { cfg.pitchDeg = Float(pitch) }
         cfg.spatialAudio = (e["spatial_audio"] ?? 0.0) > 0.5
+        if let bl = e["black_level"], bl.isFinite { cfg.blackLevel = Float(bl) }
+        if let gm = e["gamma"], gm.isFinite { cfg.gamma = Float(gm) }
+        if let sat = e["saturation"], sat.isFinite { cfg.saturation = Float(sat) }
         return cfg
     }
 
@@ -540,6 +568,9 @@ enum FormatStore {
                 "zoom": Double(cfg.zoom),
                 "pitch_deg": Double(cfg.pitchDeg),
                 "spatial_audio": cfg.spatialAudio ? 1.0 : 0.0,
+                "black_level": Double(cfg.blackLevel),
+                "gamma": Double(cfg.gamma),
+                "saturation": Double(cfg.saturation),
             ]
             cache[k] = entry
         } else {

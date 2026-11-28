@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 
 func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     if !condition() {
@@ -19,12 +20,17 @@ struct TestRunner {
         check(FormatHelpers.formatDuration(-10) == "0:00", "negative duration")
 
         // 2. PlaybackConfig clamping & detection
-        let clampedCfg = PlaybackConfig(fisheyeFovDeg: .nan, flipV: -5, depth: 99, zoom: 0.1, pitchDeg: -200)
+        let clampedCfg = PlaybackConfig(
+            fisheyeFovDeg: .nan, flipV: -5, depth: 99, zoom: 0.1, pitchDeg: -200,
+            blackLevel: 0.5, gamma: 9.0, saturation: 0.05)
         check(clampedCfg.fisheyeFovDeg == 190, "NaN FOV fallback")
         check(clampedCfg.flipV == -1, "negative flipV normalized")
         check(clampedCfg.depth == 0.1, "depth clamped upper")
         check(clampedCfg.zoom == 1.0, "zoom clamped lower")
         check(clampedCfg.pitchDeg == -60, "pitch clamped lower")
+        check(clampedCfg.blackLevel == 0.06, "blackLevel clamped upper")
+        check(clampedCfg.gamma == 1.35, "gamma clamped upper")
+        check(clampedCfg.saturation == 0.5, "saturation clamped lower")
 
         let d180 = PlaybackConfig.detect(from: "Clip_180_SBS.mp4")
         check(d180.config.projection == .equirect180 && d180.config.stereo == .sbs, "180 SBS detection")
@@ -220,6 +226,47 @@ struct TestRunner {
         check(parsedTagsLaunch?.tags == ["VR180", "Cinema"], "vm_launch.json top-level tags parsed")
         check(parsedTagsLaunch?.catalogTags == ["VR180", "SciFi", "Nature"], "vm_launch.json catalog_tags parsed")
         check(parsedTagsLaunch?.playlist.first?.tags == ["VR180", "Cinema"], "playlist entry tags parsed")
+
+        // 9. FormatStore per-file OLED Mura Guard / Gamma / Saturation persistence & AmbilightStore toggle
+        let colorClip = tmpDir.appendingPathComponent("oled_color_vr.mp4")
+        try Data("video-color".utf8).write(to: colorClip)
+        var customColorCfg = PlaybackConfig(projection: .cinema2d, stereo: .sbs)
+        customColorCfg.blackLevel = 0.024
+        customColorCfg.gamma = 1.10
+        customColorCfg.saturation = 1.25
+        FormatStore.set(customColorCfg, for: colorClip)
+        let loadedColorCfg = FormatStore.config(for: colorClip)
+        check(loadedColorCfg?.projection == .cinema2d && loadedColorCfg?.stereo == .sbs, "FormatStore projection & stereo roundtrip")
+        check(abs((loadedColorCfg?.blackLevel ?? 0) - 0.024) < 1e-4, "FormatStore blackLevel roundtrip")
+        check(abs((loadedColorCfg?.gamma ?? 1) - 1.10) < 1e-4, "FormatStore gamma roundtrip")
+        check(abs((loadedColorCfg?.saturation ?? 1) - 1.25) < 1e-4, "FormatStore saturation roundtrip")
+        FormatStore.set(nil, for: colorClip)
+
+        let initialAmb = AmbilightStore.enabled
+        let toggledAmb = AmbilightStore.toggle()
+        check(toggledAmb == !initialAmb && AmbilightStore.enabled == toggledAmb, "AmbilightStore toggle")
+        AmbilightStore.enabled = initialAmb
+
+        // 10. HevcTagFixer.tryPatchInPlace fast path
+        let autoMp4URL = tmpDir.appendingPathComponent("auto_hev1.mp4")
+        try moov.write(to: autoMp4URL)
+        check(HevcTagFixer.quickInspectUnplayable(url: autoMp4URL) != nil, "auto_hev1 initially flagged as hev1")
+        let patchDetail = HevcTagFixer.tryPatchInPlace(url: autoMp4URL)
+        check(patchDetail != nil, "tryPatchInPlace succeeds when SPS+PPS exist in hvcC")
+        check(HevcTagFixer.quickInspectUnplayable(url: autoMp4URL) == nil, "auto_hev1 passes quickInspect after tryPatchInPlace")
+
+        // 11. Runtime Metal Shader compilation check (ShaderTypes.h + Shader.metal)
+        let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let typesURL = repoRoot.appendingPathComponent("player/ShaderTypes.h")
+        let metalURL = repoRoot.appendingPathComponent("player/Shader.metal")
+        let typesSrc = try String(contentsOf: typesURL, encoding: .utf8)
+        let metalSrc = try String(contentsOf: metalURL, encoding: .utf8)
+        let combinedSrc = metalSrc.replacingOccurrences(of: "#include \"ShaderTypes.h\"", with: typesSrc)
+        if let device = MTLCreateSystemDefaultDevice() {
+            let lib = try device.makeLibrary(source: combinedSrc, options: nil)
+            check(lib.makeFunction(name: "vs_main") != nil, "vs_main compiled in Metal library")
+            check(lib.makeFunction(name: "fs_main") != nil, "fs_main compiled in Metal library")
+        }
 
         print("Swift unit tests passed!")
     }

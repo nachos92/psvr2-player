@@ -74,6 +74,7 @@ final class UIOverlay {
         // Comfort & NSFW controls
         case toggleLoop, addBookmark, nextMarker, toggleFavorite
         case depthDown, depthUp, cycleZoom, cycleBedPitch, toggleSpatial, cycleSharpness
+        case cycleBlackLevel, cycleGamma, cycleSaturation, toggleAmbilight, resetImageControls
         // Queue / Library / Rating / Tags panel
         case showQueue, queueDone, queueUp, queueDown, queueNext, queueRandom, toggleAutoNext
         case setRating(Int), queueSelectPlaylist(Int), queueSelectMarker(Int)
@@ -171,6 +172,13 @@ final class UIOverlay {
     private var osdFadeStart = 0.0
     private var osdUntil = 0.0
     private var osdDirty = false
+    private var needsMipmapGen = false
+
+    func takeNeedsMipmapGeneration() -> Bool {
+        guard needsMipmapGen else { return false }
+        needsMipmapGen = false
+        return true
+    }
 
     private var osdActive: Bool { osdUntil > CACurrentMediaTime() }
 
@@ -210,7 +218,7 @@ final class UIOverlay {
 
     init?(device: MTLDevice) {
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.pixelW, height: Self.pixelH, mipmapped: false)
+            pixelFormat: .bgra8Unorm, width: Self.pixelW, height: Self.pixelH, mipmapped: true)
         desc.usage = [.shaderRead]
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         texture = tex
@@ -417,12 +425,12 @@ final class UIOverlay {
     private func buildFormatButtons() {
         buttons.removeAll()
         formatLabels.removeAll()
-        let x0 = Self.centerX + 24.0, labelW = 190.0, rowH = 56.0, gap = 10.0
+        let x0 = Self.centerX + 24.0, labelW = 190.0, rowH = 47.0, gap = 8.0
         let optX = x0 + labelW + 14.0
         let optW = Self.centerX + Double(Self.centerW) - 24.0 - optX
 
         func rowRect(_ i: Int) -> Double { // CG y of the bottom edge of row i (from the top)
-            Double(Self.texH) - 70.0 - Double(i) * (rowH + gap) - rowH
+            Double(Self.texH) - 66.0 - Double(i) * (rowH + gap) - rowH
         }
         func addRow(_ i: Int, label: @escaping () -> String,
                     options: [(String, ButtonAction, Bool)]) {
@@ -466,9 +474,20 @@ final class UIOverlay {
             ("✨ Focus: \(SharpnessStore.current.label)", .cycleSharpness, SharpnessStore.current != .off),
             (AudioTargetStore.current == .headset ? "🎧 Headset" : "🔊 Mac", .ui(.toggleAudioTarget), AudioTargetStore.current == .mac),
         ])
+        let blLabel = renderer?.blackLevelLabel ?? "Off"
+        let gm = cfg?.gamma ?? 1.0
+        let satPct = Int(((cfg?.saturation ?? 1.0) * 100).rounded())
+        let glowOn = AmbilightStore.enabled
+        addRow(5, label: { "OLED & Color" }, options: [
+            ("🌑 Blk: \(blLabel)", .cycleBlackLevel, (cfg?.blackLevel ?? 0) > 0.005),
+            (String(format: "☀ γ %.2f", gm), .cycleGamma, abs(gm - 1.0) > 0.02),
+            ("🎨 Sat \(satPct)%", .cycleSaturation, abs((cfg?.saturation ?? 1.0) - 1.0) > 0.02),
+            (glowOn ? "🌌 Glow:On" : "🌌 Glow:Off", .toggleAmbilight, glowOn),
+            ("↺ Reset", .resetImageControls, false),
+        ])
 
         buttons.append(Button(
-            rect: CGRect(x: Self.centerX + (Double(Self.centerW) - 300) / 2, y: 12, width: 300, height: 52),
+            rect: CGRect(x: Self.centerX + (Double(Self.centerW) - 300) / 2, y: 10, width: 300, height: 46),
             label: { "Done" }, action: .formatDone))
     }
 
@@ -880,7 +899,8 @@ final class UIOverlay {
             }
         }
 
-        if CACurrentMediaTime() - lastActivity > 3.0 {
+        let autoHideTimeout = (mode == .format || mode == .queue) ? 7.0 : 3.0
+        if CACurrentMediaTime() - lastActivity > autoHideTimeout {
             hide()
             return
         }
@@ -1126,6 +1146,26 @@ final class UIOverlay {
             renderer?.cycleSharpness()
             buildFormatButtons()
             redrawSoon()
+        case .cycleBlackLevel:
+            renderer?.cycleBlackLevel()
+            buildFormatButtons()
+            redrawSoon()
+        case .cycleGamma:
+            renderer?.cycleGamma()
+            buildFormatButtons()
+            redrawSoon()
+        case .cycleSaturation:
+            renderer?.cycleSaturation()
+            buildFormatButtons()
+            redrawSoon()
+        case .toggleAmbilight:
+            renderer?.toggleAmbilight()
+            buildFormatButtons()
+            redrawSoon()
+        case .resetImageControls:
+            renderer?.resetImageControls()
+            buildFormatButtons()
+            redrawSoon()
         case .showQueue:
             mode = .queue
             buildQueueButtons()
@@ -1215,6 +1255,13 @@ final class UIOverlay {
 
     func markActivity() {
         lastActivity = CACurrentMediaTime()
+    }
+
+    func wakeFromClick() {
+        lastActivity = CACurrentMediaTime()
+        if !active && renderer?.passthrough?.active != true {
+            show()
+        }
     }
 
     func redrawSoon() {
@@ -1424,7 +1471,7 @@ final class UIOverlay {
             } else {
                 switch mode {
                 case .picker: fontSize = 26
-                case .format: fontSize = 22
+                case .format: fontSize = 21
                 case .queue: fontSize = 21
                 case .controls:
                     switch b.style {
@@ -1447,7 +1494,7 @@ final class UIOverlay {
         // "Format" submenu row labels
         if mode == .format {
             for label in formatLabels {
-                drawText(label.text(), in: label.rect, size: 25,
+                drawText(label.text(), in: label.rect, size: 23,
                          color: NSColor(white: 0.84, alpha: 1), centered: false)
             }
         }
@@ -1472,7 +1519,7 @@ final class UIOverlay {
             drawText(loading ? "Reading… " + shown : shown,
                      in: topRect, size: 26, color: NSColor(white: 0.80, alpha: 1))
         case .format:
-            drawText("Playback & Comfort", in: topRect, size: 30,
+            drawText("Playback, OLED & Comfort", in: topRect, size: 28,
                      color: NSColor(white: 0.94, alpha: 1))
         case .queue:
             let hasPl = !(renderer?.playlist.isEmpty ?? true)
@@ -1791,6 +1838,7 @@ final class UIOverlay {
             texture.replace(
                 region: MTLRegionMake2D(0, 0, Self.pixelW, Self.pixelH), mipmapLevel: 0,
                 withBytes: data, bytesPerRow: Self.pixelW * 4)
+            needsMipmapGen = true
         }
     }
 

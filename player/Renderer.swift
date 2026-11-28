@@ -66,6 +66,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     var video: VideoSource?
     var wallLeftVideo: VideoSource?
     var wallRightVideo: VideoSource?
+    var wallLeftStereo: StereoLayout = .sbs
+    var wallRightStereo: StereoLayout = .sbs
     private var wallSyncGen: UInt64 = 0
 
     // Cached master volume (avoids reading UserDefaults at 120 Hz in Multi-Wall mode)
@@ -127,11 +129,18 @@ final class Renderer: NSObject, MTKViewDelegate {
     private(set) var fullPassthroughActive = false
     private(set) var ctrlPeekActive = false
     var pausedByPassthrough = false
+    private var smoothedPassthroughOpacity: Float = 0.0
+    private var smoothedPanelAlpha: Float = 0.0
+    private var lastAlphaTickTime = CACurrentMediaTime()
 
-    var passthroughOpacity: Float {
+    var targetPassthroughOpacity: Float {
         if fullPassthroughActive { return 1.0 }
         if ctrlPeekActive { return PeekOpacityStore.current }
         return 0.0
+    }
+
+    var passthroughOpacity: Float {
+        smoothedPassthroughOpacity
     }
 
     // UI panel in tan space: center and half-sizes (3:1 aspect matching 1536x512 texture;
@@ -328,6 +337,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         playbackRate = v
         if let p = video?.player, p.rate != 0 {
             p.rate = v
+            wallLeftVideo?.player.rate = v
+            wallRightVideo?.player.rate = v
         }
         overlay?.showOSD(String(format: "Speed %g×", v))
         print(String(format: "[player] speed: %g×", v))
@@ -351,11 +362,19 @@ final class Renderer: NSObject, MTKViewDelegate {
                 self.exitPassthrough(resumeIfPaused: true)
             }
         }
-        fullPassthroughActive = true
+        if fullPassthroughActive {
+            fullPassthroughActive = false
+            pausedByPassthrough = false
+            wallLeftVideo?.player.pause()
+            wallRightVideo?.player.pause()
+        }
         if let p = video?.player, p.rate != 0 {
             p.pause()
+            wallLeftVideo?.player.pause()
+            wallRightVideo?.player.pause()
             pausedByPassthrough = true
         }
+        fullPassthroughActive = true
         overlay?.hide()
         overlay?.clearOSD()
         overlay?.releaseMouseToDesktop()
@@ -375,6 +394,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         if resumeIfPaused && pausedByPassthrough {
             pausedByPassthrough = false
             video?.player.rate = playbackRate
+            wallLeftVideo?.player.rate = playbackRate
+            wallRightVideo?.player.rate = playbackRate
         } else {
             pausedByPassthrough = false
         }
@@ -428,6 +449,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         wallLeftVideo = nil
         wallRightVideo?.stop()
         wallRightVideo = nil
+        // Restore main player volume after leaving Multi-Wall gaze attenuation
+        if let mainV = video, mainV.deviceVolume() == nil {
+            mainV.player.volume = masterVolume
+        }
     }
 
     func syncWallVideos() {
@@ -479,13 +504,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         let safeRight = (UnplayableStore.reasonIfMarkedUnplayable(for: rightURL) == nil
             && HevcTagFixer.quickInspectUnplayable(url: rightURL) == nil) ? rightURL : mainV.url
 
+        let leftCfg = FormatStore.config(for: safeLeft) ?? PlaybackConfig.detect(from: safeLeft.lastPathComponent).config
+        let rightCfg = FormatStore.config(for: safeRight) ?? PlaybackConfig.detect(from: safeRight.lastPathComponent).config
+        wallLeftStereo = (safeLeft == mainV.url) ? config.stereo : leftCfg.stereo
+        wallRightStereo = (safeRight == mainV.url) ? config.stereo : rightCfg.stereo
+        let targetRate = (mainV.player.rate == 0) ? 0.0 : playbackRate
+
         let vl = VideoSource(url: safeLeft, device: device, isWallCompanion: true)
         vl.applyAudioRouting()
         vl.player.volume = 0.0
         if safeLeft == mainV.url {
             vl.player.seek(to: CMTime(seconds: 60, preferredTimescale: 600))
         }
-        vl.player.rate = playbackRate
+        vl.player.rate = targetRate
         wallLeftVideo = vl
 
         let vr = VideoSource(url: safeRight, device: device, isWallCompanion: true)
@@ -494,7 +525,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if safeRight == mainV.url {
             vr.player.seek(to: CMTime(seconds: 180, preferredTimescale: 600))
         }
-        vr.player.rate = playbackRate
+        vr.player.rate = targetRate
         wallRightVideo = vr
     }
 
@@ -654,6 +685,86 @@ final class Renderer: NSObject, MTKViewDelegate {
         print("[player] sweet-spot focus: \(next.label)")
     }
 
+    var blackLevelLabel: String {
+        let bl = config.blackLevel
+        if bl < 0.005 { return "Off" }
+        if bl < 0.018 { return "Low" }
+        if bl < 0.030 { return "Med" }
+        return "High"
+    }
+
+    func cycleBlackLevel() {
+        let steps: [(Float, String)] = [(0.0, "Off"), (0.012, "Low"), (0.024, "Med"), (0.038, "High")]
+        let idx = steps.firstIndex(where: { abs($0.0 - config.blackLevel) < 0.005 }) ?? 0
+        let next = steps[(idx + 1) % steps.count]
+        config.blackLevel = next.0
+        overlay?.showOSD("OLED Black Guard: \(next.1)")
+        overlay?.redrawSoon()
+        print("[player] OLED black guard: \(next.1) (\(next.0))")
+    }
+
+    func cycleGamma() {
+        let steps: [Float] = [0.85, 0.92, 1.0, 1.10, 1.22]
+        let idx = steps.firstIndex(where: { abs($0 - config.gamma) < 0.03 }) ?? 2
+        let next = steps[(idx + 1) % steps.count]
+        config.gamma = next
+        overlay?.showOSD(String(format: "Gamma %.2f", next))
+        overlay?.redrawSoon()
+        print(String(format: "[player] gamma: %.2f", next))
+    }
+
+    func cycleSaturation() {
+        let steps: [Float] = [0.85, 1.0, 1.12, 1.25]
+        let idx = steps.firstIndex(where: { abs($0 - config.saturation) < 0.04 }) ?? 1
+        let next = steps[(idx + 1) % steps.count]
+        config.saturation = next
+        let pct = Int((next * 100).rounded())
+        overlay?.showOSD("Saturation \(pct)%")
+        overlay?.redrawSoon()
+        print("[player] saturation: \(pct)%")
+    }
+
+    func toggleAmbilight() {
+        let on = AmbilightStore.toggle()
+        overlay?.showOSD("Theater Glow: \(on ? "ON" : "OFF")")
+        overlay?.redrawSoon()
+        print("[player] theater ambilight glow: \(on ? "on" : "off")")
+    }
+
+    func resetImageControls() {
+        config.blackLevel = 0.0
+        config.gamma = 1.0
+        config.saturation = 1.0
+        overlay?.showOSD("Color & Black Reset")
+        overlay?.redrawSoon()
+        print("[player] image color controls reset")
+    }
+
+    private static func packVideoFlags(_ v: VideoSource?) -> Float {
+        guard let v else { return 0 }
+        var bits: Int32 = 0
+        if v.isBGRA { bits |= PSVR2_VIDFLAG_BGRA }
+        if v.fullRange { bits |= PSVR2_VIDFLAG_FULLRANGE }
+        if v.bt2020 { bits |= PSVR2_VIDFLAG_BT2020 }
+        if v.transferFunction == 1 {
+            bits |= PSVR2_VIDFLAG_TF_PQ
+        } else if v.transferFunction == 2 {
+            bits |= PSVR2_VIDFLAG_TF_HLG
+        }
+        return Float(bits)
+    }
+
+    private static func effectiveCinemaAspect(for v: VideoSource?, stereo: StereoLayout) -> Float {
+        let raw = v?.naturalAspect ?? (16.0 / 9.0)
+        let eff: Float
+        switch stereo {
+        case .sbs: eff = raw * 0.5
+        case .tb: eff = raw * 2.0
+        case .mono: eff = raw
+        }
+        return max(0.5, min(3.0, eff))
+    }
+
     // Anchor the panel in front of the current gaze (keeping the horizon)
     func anchorPanel() {
         let f = tracker.viewQuat.act(SIMD3<Float>(0, 0, -1))
@@ -695,11 +806,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         if !wornState {
             if player.rate != 0 {
                 player.pause()
+                wallLeftVideo?.player.pause()
+                wallRightVideo?.player.pause()
                 autoPaused = true
                 print("[player] headset off — pausing")
             }
         } else if autoPaused {
-            player.play()
+            player.rate = playbackRate
+            wallLeftVideo?.player.rate = playbackRate
+            wallRightVideo?.player.rate = playbackRate
             autoPaused = false
             print("[player] headset on — resuming")
         }
@@ -798,10 +913,34 @@ final class Renderer: NSObject, MTKViewDelegate {
         // currentDrawable blocks while all drawables are in flight — sample pose only after it
         guard let drawable = view.currentDrawable,
               let rpd = view.currentRenderPassDescriptor,
-              let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
+              let cmd = queue.makeCommandBuffer() else { return }
+
+        // Generate UI texture mipmaps only when CoreGraphics uploaded a new UI bitmap
+        if let ov = overlay, ov.takeNeedsMipmapGeneration(),
+           let blit = cmd.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: ov.texture)
+            blit.endEncoding()
+        }
+
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
         let poseTime = CACurrentMediaTime()
+        let alphaDt = Float(min(0.1, max(0.0, poseTime - lastAlphaTickTime)))
+        lastAlphaTickTime = poseTime
+        let alphaStep = 1.0 - expf(-alphaDt * 20.0)
+        smoothedPassthroughOpacity += (targetPassthroughOpacity - smoothedPassthroughOpacity) * alphaStep
+        if abs(targetPassthroughOpacity - smoothedPassthroughOpacity) < 0.004 {
+            smoothedPassthroughOpacity = targetPassthroughOpacity
+        }
+        let panelShown = (overlay?.displayVisible ?? false) && NSEvent.pressedMouseButtons & 0x2 == 0
+        if overlay?.active == true {
+            let targetPanel: Float = panelShown ? 1.0 : 0.0
+            smoothedPanelAlpha += (targetPanel - smoothedPanelAlpha) * alphaStep
+        } else {
+            // When only the OSD/banner plate is visible, it already animates its own fade alpha
+            smoothedPanelAlpha = panelShown ? 1.0 : 0.0
+        }
+
         lastPoseTime = poseTime
         tracker.frameLookaheadS = poseLookahead(now: poseTime)
         statLookaheadSum += Double(tracker.frameLookaheadS)
@@ -856,14 +995,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         let env = video == nil ? envTexture : nil
-        let rawAspect = video?.naturalAspect ?? (16.0 / 9.0)
-        let effectiveAspect: Float
-        switch config.stereo {
-        case .sbs: effectiveAspect = rawAspect * 0.5
-        case .tb: effectiveAspect = rawAspect * 2.0
-        case .mono: effectiveAspect = rawAspect
-        }
-        let cinemaAspect = max(0.5, min(3.0, effectiveAspect))
+        let cinemaAspect = Self.effectiveCinemaAspect(for: video, stereo: config.stereo)
+        let wallLeftAspect = Self.effectiveCinemaAspect(for: wallLeftVideo, stereo: wallLeftStereo)
+        let wallRightAspect = Self.effectiveCinemaAspect(for: wallRightVideo, stereo: wallRightStereo)
 
         let cursorU: Float
         let cursorV: Float
@@ -888,7 +1022,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             p1: SIMD4(gyroW.x, gyroW.y, gyroW.z, scanoutDuration),
             p2: SIMD4(
                 chromaticEnabled ? 1 : 0,
-                (overlay?.displayVisible ?? false) && NSEvent.pressedMouseButtons & 0x2 == 0 ? 1 : 0,
+                smoothedPanelAlpha,
                 cursorU,
                 cursorV),
             p3: SIMD4(panelCenter.x, panelCenter.y, panelHalf.x, panelHalf.y),
@@ -910,9 +1044,23 @@ final class Renderer: NSObject, MTKViewDelegate {
             p7: SIMD4(
                 wallLeftVideo?.textureY != nil ? 1 : 0,
                 wallRightVideo?.textureY != nil ? 1 : 0,
-                (wallLeftVideo?.isBGRA ?? false) ? 1 : 0,
-                (wallRightVideo?.isBGRA ?? false) ? 1 : 0),
-            p8: SIMD4(passthrough?.zoom ?? 1.0, passthroughOpacity, env != nil ? 0 : sharpnessMode.strength, 0))
+                Self.packVideoFlags(wallLeftVideo),
+                Self.packVideoFlags(wallRightVideo)),
+            p8: SIMD4(
+                passthrough?.zoom ?? 1.0,
+                passthroughOpacity,
+                env != nil ? 0 : sharpnessMode.strength,
+                Float(env != nil ? 0 : (video?.transferFunction ?? 0))),
+            p9: SIMD4(
+                env != nil ? 0 : config.blackLevel,
+                env != nil ? 1.0 : config.gamma,
+                env != nil ? 1.0 : config.saturation,
+                AmbilightStore.enabled ? 1.0 : 0.0),
+            p10: SIMD4(
+                wallLeftAspect,
+                wallRightAspect,
+                Float(wallLeftStereo.rawValue),
+                Float(wallRightStereo.rawValue)))
 
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&uni, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
@@ -926,6 +1074,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setFragmentTexture(wallLeftVideo?.textureCbCr ?? placeholderCbCr, index: 6)
         enc.setFragmentTexture(wallRightVideo?.textureY ?? placeholderY, index: 7)
         enc.setFragmentTexture(wallRightVideo?.textureCbCr ?? placeholderCbCr, index: 8)
+        enc.setFragmentTexture(envTexture ?? placeholderY, index: 9)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
 

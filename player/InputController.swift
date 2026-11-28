@@ -17,6 +17,7 @@ enum KeyCode {
     static let v: UInt16 = 9
     static let b: UInt16 = 11
     static let q: UInt16 = 12
+    static let w: UInt16 = 13
     static let e: UInt16 = 14
     static let r: UInt16 = 15
     static let y: UInt16 = 16
@@ -32,7 +33,9 @@ enum KeyCode {
     static let zero: UInt16 = 29
     static let rightBracket: UInt16 = 30
     static let o: UInt16 = 31
+    static let u: UInt16 = 32
     static let leftBracket: UInt16 = 33
+    static let i: UInt16 = 34
     static let p: UInt16 = 35
     static let l: UInt16 = 37
     static let j: UInt16 = 38
@@ -174,6 +177,12 @@ final class PlayerView: MTKView {
             r.overlay?.redrawSoon()
         case KeyCode.o:
             r.cycleSharpness()
+        case KeyCode.u:
+            r.cycleBlackLevel()
+        case KeyCode.i:
+            r.cycleGamma()
+        case KeyCode.w:
+            r.cycleSaturation()
         case KeyCode.k:
             r.addBookmarkAtCurrentTime()
         case KeyCode.j:
@@ -268,6 +277,8 @@ final class PlayerView: MTKView {
         let t0 = CACurrentMediaTime()
         if pausing {
             p.pause()
+            r.wallLeftVideo?.player.pause()
+            r.wallRightVideo?.player.pause()
             if r.overlay?.active != true {
                 r.showVideoInfoBanner(isPaused: true, holdDuration: 3.0)
             }
@@ -276,6 +287,8 @@ final class PlayerView: MTKView {
                 p.pause()
             }
             p.rate = r.playbackRate
+            r.wallLeftVideo?.player.rate = r.playbackRate
+            r.wallRightVideo?.player.rate = r.playbackRate
             if r.overlay?.active != true {
                 r.showVideoInfoBanner(isPaused: false, holdDuration: 1.6)
             }
@@ -340,7 +353,7 @@ final class PlayerView: MTKView {
     override func mouseDown(with event: NSEvent) {
         guard let r = renderer, let overlay = r.overlay else { return }
         guard overlay.active else {
-            overlay.markActivity()
+            overlay.wakeFromClick()
             return
         }
         if let action = overlay.click() {

@@ -57,6 +57,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var loadGeneration: UInt64 = 0
     private var consecutiveUnplayableSkips = 0
     private var unplayableSkipDirection = 1
+    private var sleepActivity: NSObjectProtocol?
+    private var lastUnplayableHev1URL: URL?
+    private var lastUnplayableHev1Entry: PlaylistEntry?
+
+    private func updateDisplaySleepAssertion() {
+        let shouldPreventSleep: Bool
+        if let r = renderer,
+           let v = r.video,
+           v.player.rate != 0,
+           v.player.timeControlStatus != .paused,
+           (!r.proximityEnabled || r.wornState) {
+            shouldPreventSleep = true
+        } else {
+            shouldPreventSleep = false
+        }
+        if shouldPreventSleep && sleepActivity == nil {
+            sleepActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
+                reason: "PSVR2 VR Video Playback")
+        } else if !shouldPreventSleep, let act = sleepActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            sleepActivity = nil
+        }
+    }
 
     init(videoURL: URL?) {
         self.videoURL = videoURL
@@ -200,8 +224,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.showOSD(
                 Self.vrDisplayIsMirrored()
                     ? "PS VR2 mirrors the monitor — set it to \u{201C}Extended display\u{201D} in Displays settings"
-                    : "Headset not found — power on PS VR2, then restart the player",
-                duration: 3600)
+                    : "Preview Mode — PS VR2 headset not detected",
+                duration: 6)
         }
 
         let view = PlayerView(frame: screen.frame, device: device)
@@ -381,18 +405,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func fixCurrentHev1Video() {
-        guard let renderer, let v = renderer.video, v.url.isFileURL else { return }
-        let fileURL = v.url
-        let entry: PlaylistEntry? = (renderer.playlistIndex >= 0 && renderer.playlistIndex < renderer.playlist.count)
-            ? renderer.playlist[renderer.playlistIndex]
-            : nil
+        guard let renderer else { return }
+        let fileURL: URL
+        let entry: PlaylistEntry?
+        if let v = renderer.video, v.url.isFileURL {
+            fileURL = v.url
+            entry = (renderer.playlistIndex >= 0 && renderer.playlistIndex < renderer.playlist.count)
+                ? renderer.playlist[renderer.playlistIndex]
+                : nil
+            // Release AVFoundation file handles before patching/remuxing on disk.
+            renderer.stopWallVideos()
+            v.stop()
+            renderer.video = nil
+        } else if let pendingURL = lastUnplayableHev1URL, pendingURL.isFileURL {
+            fileURL = pendingURL
+            entry = lastUnplayableHev1Entry
+        } else {
+            return
+        }
 
         remoteControl?.setFixHev1Busy(true)
         renderer.overlay?.showOSD("Fixing hev1 → hvc1…", duration: 10)
-        // Release AVFoundation file handles before patching/remuxing on disk.
-        renderer.stopWallVideos()
-        v.stop()
-        renderer.video = nil
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let res = HevcTagFixer.fix(url: fileURL)
@@ -401,20 +434,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.remoteControl?.setFixHev1Busy(false)
                 switch res {
                 case .alreadySupported:
+                    UnplayableStore.clear(for: fileURL)
+                    self.lastUnplayableHev1URL = nil
+                    self.remoteControl?.setPendingHev1FixURL(nil)
                     print("[video] hev1 fix: already supported, reloading")
                     self.loadVideo(fileURL, overrideEntry: entry)
                 case .patchedInPlace(let fixedURL, let detail):
+                    UnplayableStore.clear(for: fileURL)
+                    UnplayableStore.clear(for: fixedURL)
+                    self.lastUnplayableHev1URL = nil
+                    self.remoteControl?.setPendingHev1FixURL(nil)
                     print("[video] hev1 → hvc1 patched in place (\(detail)): \(fixedURL.lastPathComponent)")
                     self.renderer?.overlay?.showOSD("Fixed hev1 → hvc1 (\(detail))")
                     self.loadVideo(fixedURL, overrideEntry: entry)
                 case .remuxed(let outURL):
+                    UnplayableStore.clear(for: fileURL)
+                    UnplayableStore.clear(for: outURL)
+                    self.lastUnplayableHev1URL = nil
+                    self.remoteControl?.setPendingHev1FixURL(nil)
                     print("[video] hev1 remuxed to: \(outURL.lastPathComponent)")
                     self.renderer?.overlay?.showOSD("Remuxed to \(outURL.lastPathComponent)")
                     self.loadVideo(outURL, overrideEntry: entry)
                 case .failed(let err):
                     print("[video] hev1 fix failed: \(err)")
                     self.renderer?.overlay?.showOSD("Fix failed: \(err)", duration: 6)
-                    self.loadVideo(fileURL, overrideEntry: entry)
+                    self.remoteControl?.showAlert(title: "⚠️ Fix hev1 fallito", detail: err, duration: 12)
                 }
             }
         }
@@ -559,6 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncNowPlayingState() {
+        updateDisplaySleepAssertion()
         guard let r = renderer else { return }
         var np: [String: Any] = [
             "passthrough": r.fullPassthroughActive,
@@ -881,8 +926,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         renderer.currentTitle = displayTitle
 
         if let cachedReason = UnplayableStore.reasonIfMarkedUnplayable(for: effectiveURL) {
-            handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: cachedReason, generation: gen)
-            return
+            // If a previously marked hev1 file can be losslessly 4-byte patched in place, fix it now
+            if cachedReason.contains("hev1"), effectiveURL.isFileURL,
+               let detail = HevcTagFixer.tryPatchInPlace(url: effectiveURL) {
+                UnplayableStore.clear(for: effectiveURL)
+                print("[video] auto-patched cached hev1 → hvc1 in place (\(detail)): \(effectiveURL.lastPathComponent)")
+            } else {
+                handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: cachedReason,
+                                      overrideEntry: overrideEntry, generation: gen)
+                return
+            }
         }
 
         if effectiveURL.isFileURL {
@@ -894,9 +947,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self, self.loadGeneration == gen else { return }
                     if let reason {
                         UnplayableStore.markUnplayable(effectiveURL, reason: reason)
-                        self.handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: reason, generation: gen)
+                        self.handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: reason,
+                                                   overrideEntry: overrideEntry, generation: gen)
                         return
                     }
+                    UnplayableStore.clear(for: effectiveURL)
+                    self.lastUnplayableHev1URL = nil
+                    self.remoteControl?.setPendingHev1FixURL(nil)
                     self.consecutiveUnplayableSkips = 0
                     self.startPlayback(
                         effectiveURL: effectiveURL,
@@ -920,11 +977,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             remembered: remembered)
     }
 
-    private func handleUnplayableVideo(url: URL, title: String, reason: String, generation: UInt64) {
+    private func handleUnplayableVideo(url: URL,
+                                       title: String,
+                                       reason: String,
+                                       overrideEntry: PlaylistEntry? = nil,
+                                       generation: UInt64) {
         guard let renderer, loadGeneration == generation else { return }
         renderer.stopWallVideos()
         renderer.video?.stop()
         renderer.video = nil
+        if reason.contains("hev1") && url.isFileURL {
+            lastUnplayableHev1URL = url
+            lastUnplayableHev1Entry = overrideEntry
+            remoteControl?.setPendingHev1FixURL(url)
+        }
         print("[video] UNPLAYABLE (\(reason)): \(url.lastPathComponent)")
 
         consecutiveUnplayableSkips += 1
@@ -999,7 +1065,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let handleRuntimeFailure: (String) -> Void = { [weak self, weak vs] reason in
             guard let self, let vs, self.renderer?.video === vs, self.loadGeneration == gen else { return }
             UnplayableStore.markUnplayable(effectiveURL, reason: reason)
-            self.handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: reason, generation: gen)
+            self.handleUnplayableVideo(url: effectiveURL, title: displayTitle, reason: reason,
+                                       overrideEntry: overrideEntry, generation: gen)
         }
         vs.onUnsupported = handleRuntimeFailure
         vs.onFailed = handleRuntimeFailure
@@ -1072,6 +1139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let act = sleepActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            sleepActivity = nil
+        }
         bridgePollTimer?.invalidate()
         bridgePollTimer = nil
         statusTimer?.invalidate()

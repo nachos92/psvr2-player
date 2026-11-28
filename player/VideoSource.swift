@@ -111,6 +111,8 @@ final class VideoSource {
     private(set) var fullRange = false
     private(set) var bt2020 = false
     private(set) var isBGRA = false
+    // 0 = SDR (BT.709 / sRGB), 1 = PQ (SMPTE ST 2084), 2 = HLG (ITU-R BT.2100)
+    private(set) var transferFunction: Int32 = 0
     private(set) var naturalAspect: Float = 16.0 / 9.0
     private(set) var durationSeconds: Double?
     private(set) var audioDeviceID: AudioDeviceID?
@@ -688,16 +690,34 @@ final class VideoSource {
         fullRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
 
+        var isBt2020 = false
         if let matrix = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) as? NSString {
-            bt2020 = matrix == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as NSString)
+            isBt2020 = matrix == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as NSString)
         }
+        if let primaries = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, nil) as? NSString,
+           primaries == (kCVImageBufferColorPrimaries_ITU_R_2020 as NSString) {
+            isBt2020 = true
+        }
+        bt2020 = isBt2020
+
+        var tfCode: Int32 = 0
+        if let tf = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) as? NSString {
+            let tfStr = tf as String
+            if tf == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as NSString) || tfStr.contains("2084") {
+                tfCode = 1
+            } else if tf == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as NSString) || tfStr.contains("HLG") {
+                tfCode = 2
+            }
+        }
+        transferFunction = tfCode
 
         if !loggedFormat {
             loggedFormat = true
             let fourCC = Self.decodeFourCC(format)
+            let tfLabel = tfCode == 1 ? "PQ HDR10" : (tfCode == 2 ? "HLG HDR" : "SDR")
             print("[video] \(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb)) "
                 + "\(fourCC), \(tenBit ? "10-bit" : "8-bit"), "
-                + "\(fullRange ? "full" : "video") range, \(bt2020 ? "BT.2020" : "BT.709")")
+                + "\(fullRange ? "full" : "video") range, \(bt2020 ? "BT.2020" : "BT.709"), \(tfLabel)")
         }
 
         // Non-planar frame (BGRA) — read as RGB, no YUV conversion needed

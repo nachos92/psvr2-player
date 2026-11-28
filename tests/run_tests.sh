@@ -25,6 +25,6 @@ swiftc -O -target "${ARCH}-apple-macosx13.0" \
 	"$ROOT_DIR/tests/PlayerTests.swift" \
 	"$ROOT_DIR/player/MediaFormat.swift" \
 	"$ROOT_DIR/player/meta.swift" \
-	-framework Foundation -framework AVFoundation -framework CoreGraphics \
+	-framework Foundation -framework AVFoundation -framework CoreGraphics -framework Metal \
 	-o "$TMP_DIR/player_tests"
 "$TMP_DIR/player_tests"

@@ -79,11 +79,26 @@ struct PlaybackConfig: Equatable {
     }
     // Head-tracked spatial audio panning
     var spatialAudio: Bool = false
+    // OLED Mura Guard black point toe (0.0..0.06)
+    var blackLevel: Float = 0.0 {
+        didSet { blackLevel = Self.clampBlackLevel(blackLevel) }
+    }
+    // Midtone gamma adjustment (0.75..1.35, 1.0 = neutral)
+    var gamma: Float = 1.0 {
+        didSet { gamma = Self.clampGamma(gamma) }
+    }
+    // Color saturation (0.5..1.5, 1.0 = neutral)
+    var saturation: Float = 1.0 {
+        didSet { saturation = Self.clampSaturation(saturation) }
+    }
 
     static func clampFov(_ v: Float) -> Float { v.isFinite ? max(60, min(240, v)) : 190 }
     static func clampDepth(_ v: Float) -> Float { v.isFinite ? max(-0.1, min(0.1, v)) : 0 }
     static func clampZoom(_ v: Float) -> Float { v.isFinite ? max(1.0, min(2.0, v)) : 1.0 }
     static func clampPitch(_ v: Float) -> Float { v.isFinite ? max(-60, min(60, v)) : 0 }
+    static func clampBlackLevel(_ v: Float) -> Float { v.isFinite ? max(0.0, min(0.06, v)) : 0.0 }
+    static func clampGamma(_ v: Float) -> Float { v.isFinite ? max(0.75, min(1.35, v)) : 1.0 }
+    static func clampSaturation(_ v: Float) -> Float { v.isFinite ? max(0.5, min(1.5, v)) : 1.0 }
 
     init(projection: Projection = .equirect180,
          stereo: StereoLayout = .sbs,
@@ -92,7 +107,10 @@ struct PlaybackConfig: Equatable {
          depth: Float = 0,
          zoom: Float = 1.0,
          pitchDeg: Float = 0.0,
-         spatialAudio: Bool = false) {
+         spatialAudio: Bool = false,
+         blackLevel: Float = 0.0,
+         gamma: Float = 1.0,
+         saturation: Float = 1.0) {
         self.projection = projection
         self.stereo = stereo
         self.fisheyeFovDeg = Self.clampFov(fisheyeFovDeg)
@@ -101,6 +119,9 @@ struct PlaybackConfig: Equatable {
         self.zoom = Self.clampZoom(zoom)
         self.pitchDeg = Self.clampPitch(pitchDeg)
         self.spatialAudio = spatialAudio
+        self.blackLevel = Self.clampBlackLevel(blackLevel)
+        self.gamma = Self.clampGamma(gamma)
+        self.saturation = Self.clampSaturation(saturation)
     }
 
     // Result of the automatic guess. The flags tell which parts the file name
@@ -409,6 +430,46 @@ enum HevcTagFixer {
         }
     }
 
+    // Fast (< 2 ms) lossless 4-byte in-place retag when SPS & PPS are already present in hvcC.
+    // Never invokes ffmpeg. Returns the parameter summary string on success, nil otherwise.
+    static func tryPatchInPlace(url: URL) -> String? {
+        guard url.isFileURL else { return nil }
+        let ext = url.pathExtension.lowercased()
+        guard ["mp4", "mov", "m4v"].contains(ext) else { return nil }
+        do {
+            let fh = try FileHandle(forReadingFrom: url)
+            defer { try? fh.close() }
+            let fileSize = try fh.seekToEnd()
+            let entries = try findSampleEntries(fh: fh, start: 0, end: fileSize)
+            let hev1Entries = entries.filter { $0.tag == "hev1" }
+            guard !hev1Entries.isEmpty else { return nil }
+
+            var patchTargets: [(offset: UInt64, detail: String)] = []
+            for e in hev1Entries {
+                guard e.size <= UInt64(maxSampleEntryBytes) else { return nil }
+                try fh.seek(toOffset: e.entryOffset)
+                guard let data = try fh.read(upToCount: Int(e.size)), data.count == Int(e.size) else {
+                    return nil
+                }
+                let check = hvccParameterDetail(in: data)
+                guard check.ok else { return nil }
+                patchTargets.append((e.tagOffset, check.detail))
+            }
+            try fh.close()
+            let wf = try FileHandle(forUpdating: url)
+            defer { try? wf.close() }
+            let hvc1Bytes = Data("hvc1".utf8)
+            for target in patchTargets {
+                try wf.seek(toOffset: target.offset)
+                try wf.write(contentsOf: hvc1Bytes)
+            }
+            try wf.synchronize()
+            return patchTargets.first?.detail
+        } catch {
+            return nil
+        }
+    }
+
     static func quickInspectUnplayable(url: URL) -> String? {
         guard url.isFileURL else { return nil }
         let ext = url.pathExtension.lowercased()
@@ -435,13 +496,19 @@ enum VideoPreflight {
     }
 
     // Inspects container & track headers before instantiating AVPlayer/VideoToolbox.
+    // If the file is tagged hev1 but already has in-band hvcC SPS/PPS, transparently
+    // patches the 4-byte tag to hvc1 in place (< 2 ms) so playback works out of the box.
     // Returns nil when playable, or a short reason string if unplayable.
-    static func checkPlayability(url: URL) async -> String? {
+    static func checkPlayability(url: URL, allowAutoPatchHev1: Bool = true) async -> String? {
         if url.isFileURL && !FileManager.default.fileExists(atPath: url.path) {
             return "File non trovato"
         }
         if let quickReason = HevcTagFixer.quickInspectUnplayable(url: url) {
-            return quickReason
+            if allowAutoPatchHev1, let detail = HevcTagFixer.tryPatchInPlace(url: url) {
+                print("[video] auto-patched hev1 → hvc1 in place (\(detail)): \(url.lastPathComponent)")
+            } else {
+                return quickReason
+            }
         }
         let asset = AVURLAsset(url: url)
         do {
