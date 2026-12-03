@@ -216,8 +216,10 @@ struct TestRunner {
           "stream_url": "https://example.com/tagged.mp4",
           "tags": ["VR180", "Cinema"],
           "catalog_tags": ["VR180", "SciFi", "Nature"],
+          "start_paused": true,
           "playlist": [
-            {"stream_url": "https://example.com/tagged.mp4", "title": "Tagged", "tags": ["VR180", "Cinema"]}
+            {"stream_url": "https://example.com/tagged.mp4", "title": "Tagged", "tags": ["VR180", "Cinema"]},
+            {"stream_url": "https://example.com/img.mp4", "title": "Img", "tags": ["img"], "start_paused": true}
           ]
         }
         """
@@ -225,7 +227,16 @@ struct TestRunner {
         let parsedTagsLaunch = PlayerBridgeSync.pollPendingLaunch()
         check(parsedTagsLaunch?.tags == ["VR180", "Cinema"], "vm_launch.json top-level tags parsed")
         check(parsedTagsLaunch?.catalogTags == ["VR180", "SciFi", "Nature"], "vm_launch.json catalog_tags parsed")
+        check(parsedTagsLaunch?.startPaused == true, "vm_launch.json start_paused parsed")
         check(parsedTagsLaunch?.playlist.first?.tags == ["VR180", "Cinema"], "playlist entry tags parsed")
+        check(parsedTagsLaunch?.playlist.first?.startPaused == nil, "playlist entry start_paused defaults to nil")
+        check(parsedTagsLaunch?.playlist.last?.startPaused == true, "playlist entry start_paused parsed")
+
+        let imgClip = tmpDir.appendingPathComponent("img_clip.mp4")
+        try Data("video-img".utf8).write(to: imgClip)
+        LibraryFeedbackStore.seedFromLaunch(
+            url: imgClip, favorite: nil, rating: nil, bookmarks: [], tags: ["IMG"], isExternalLaunch: false)
+        check(LibraryFeedbackStore.hasTag("img", for: imgClip), "hasTag matches img tag case-insensitively")
 
         // 9. FormatStore per-file OLED Mura Guard / Gamma / Saturation persistence & AmbilightStore toggle
         let colorClip = tmpDir.appendingPathComponent("oled_color_vr.mp4")

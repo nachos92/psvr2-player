@@ -608,6 +608,7 @@ struct PlaylistEntry {
     var favorite: Bool = false
     var rating: Int = 0
     var tags: [String] = []
+    var startPaused: Bool?
 }
 
 // MARK: - In-headset favorites, ratings, tags & bookmarks memory
@@ -986,6 +987,7 @@ enum PlayerBridgeSync {
         var catalogTags: [String]?
         var playlist: [PlaylistEntry] = []
         var autoNext: Bool = false
+        var startPaused: Bool?
 
         var candidateKeys: Set<String> {
             var keys = Set<String>()
@@ -1200,6 +1202,7 @@ enum PlayerBridgeSync {
         ov.tags = parseTagArray(raw["tags"])
         ov.catalogTags = parseTagArray(raw["catalog_tags"])
         ov.autoNext = (raw["auto_next"] as? Bool) ?? false
+        ov.startPaused = raw["start_paused"] as? Bool
 
         if let pl = raw["playlist"] as? [[String: Any]] {
             ov.playlist = pl.compactMap { entry in
@@ -1230,6 +1233,7 @@ enum PlayerBridgeSync {
                 pe.favorite = (entry["favorite"] as? Bool) ?? false
                 pe.rating = max(0, min(5, (entry["rating"] as? Int) ?? 0))
                 pe.tags = parseTagArray(entry["tags"]) ?? []
+                pe.startPaused = entry["start_paused"] as? Bool
                 return pe
             }
         }

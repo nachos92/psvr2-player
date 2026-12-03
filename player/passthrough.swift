@@ -124,6 +124,11 @@ final class PassthroughSource {
         return zoom
     }
 
+    func changeZoom(by delta: Float) -> Float {
+        zoom = ((zoom + delta) * 10).rounded() / 10
+        return zoom
+    }
+
     func cycleSource() -> Source {
         let all = Source.allCases
         let idx = all.firstIndex(of: source) ?? 0

@@ -689,6 +689,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         overlay?.redrawSoon()
     }
 
+    func changeZoom(by delta: Float) {
+        config.zoom = ((config.zoom + delta) * 10).rounded() / 10
+        overlay?.showOSD(String(format: "Zoom %.2g×", config.zoom))
+        overlay?.redrawSoon()
+    }
+
     func cycleBedPitch() {
         let steps: [Float] = [0, 20, 35, 48]
         let idx = steps.firstIndex(where: { abs($0 - config.pitchDeg) < 3 }) ?? 0

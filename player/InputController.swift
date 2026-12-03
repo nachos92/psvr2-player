@@ -175,12 +175,13 @@ final class PlayerView: MTKView {
         case KeyCode.l:
             r.toggleLoopPoint()
         case KeyCode.z:
+            let delta: Float = event.modifierFlags.contains(.shift) ? -0.1 : 0.1
             if let pt = r.passthrough, pt.active {
-                let z = pt.cycleZoom()
+                let z = pt.changeZoom(by: delta)
                 r.overlay?.showOSD(String(format: "Cam Zoom %.2g×", z))
                 print(String(format: "[passthrough] camera zoom: %.2g×", z))
             } else {
-                r.cycleZoom()
+                r.changeZoom(by: delta)
             }
         case KeyCode.x:
             r.cycleBedPitch()

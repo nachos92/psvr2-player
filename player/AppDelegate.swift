@@ -372,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMediaRemoteCommands()
 
         print("[player] Controls: Space pause · Fn (PS5) 1× cam / 2× recenter / hold full recenter · R recenter")
-        print("[player]           ←/→ ±15s · Shift+←/→ prev/next video · ↑/↓ volume · Z zoom (or cam zoom)")
+        print("[player]           ←/→ ±15s · Shift+←/→ prev/next video · ↑/↓ volume · Z/Shift+Z zoom (or cam zoom)")
         print("[player]           B cam · M cam mode · ,/. conv/depth · 9/0 brightness · F proj · G stereo · Q quit")
     }
 
@@ -1225,9 +1225,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             bannerSubtitle = bannerSubtitle.map { "\($0) · \(resumeTag)" } ?? resumeTag
         }
 
-        vs.player.rate = renderer.playbackRate
+        let startPaused = bridgeOverride?.startPaused
+            ?? overrideEntry?.startPaused
+            ?? LibraryFeedbackStore.hasTag("img", for: effectiveURL)
+        if startPaused {
+            vs.player.pause()
+        } else {
+            vs.player.rate = renderer.playbackRate
+        }
         renderer.overlay?.refreshControls()
-        renderer.showVideoInfoBanner(isPaused: false, subtitle: bannerSubtitle, holdDuration: 3.4)
+        renderer.showVideoInfoBanner(isPaused: startPaused, subtitle: bannerSubtitle, holdDuration: 3.4)
         vs.onDurationLoaded = { [weak self, weak renderer, weak vs] _ in
             guard let self, let renderer, let vs, renderer.video === vs else { return }
             renderer.showVideoInfoBanner(isPaused: vs.player.rate == 0, subtitle: bannerSubtitle, holdDuration: 3.2)
