@@ -769,7 +769,7 @@ final class RemoteControlWindow {
         let alertCard = makeCard(
             bg: NSColor(calibratedRed: 0.36, green: 0.09, blue: 0.11, alpha: 1.0),
             border: NSColor(calibratedRed: 0.96, green: 0.38, blue: 0.38, alpha: 0.85))
-        let alertTitle = makeLabel("⚠️ Video non riproducibile", size: 17,
+        let alertTitle = makeLabel("⚠️ Video not playable", size: 17,
                                    color: NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.86, alpha: 1.0),
                                    weight: .bold)
         let alertDetail = makeLabel("", size: 14.5,
@@ -782,7 +782,7 @@ final class RemoteControlWindow {
         alertTextStack.alignment = .leading
         alertTextStack.spacing = 3
 
-        let dismissBtn = NSButton(title: "✕ Chiudi", target: self, action: #selector(remoteDismissAlert))
+        let dismissBtn = NSButton(title: "✕ Close", target: self, action: #selector(remoteDismissAlert))
         dismissBtn.bezelStyle = .rounded
         dismissBtn.controlSize = .regular
         dismissBtn.font = .systemFont(ofSize: 13, weight: .semibold)

@@ -481,7 +481,7 @@ enum HevcTagFixer {
             return nil
         }
         if entries.contains(where: { $0.tag == "hev1" }) {
-            return "Codec hev1 non supportato su macOS"
+            return "hev1 codec not supported on macOS"
         }
         return nil
     }
@@ -501,7 +501,7 @@ enum VideoPreflight {
     // Returns nil when playable, or a short reason string if unplayable.
     static func checkPlayability(url: URL, allowAutoPatchHev1: Bool = true) async -> String? {
         if url.isFileURL && !FileManager.default.fileExists(atPath: url.path) {
-            return "File non trovato"
+            return "File not found"
         }
         if let quickReason = HevcTagFixer.quickInspectUnplayable(url: url) {
             if allowAutoPatchHev1, let detail = HevcTagFixer.tryPatchInPlace(url: url) {
@@ -514,24 +514,24 @@ enum VideoPreflight {
         do {
             let tracks = try await asset.loadTracks(withMediaType: .video)
             guard let track = tracks.first else {
-                return "Nessuna traccia video"
+                return "No video track"
             }
             let decodable = (try? await track.load(.isDecodable)) ?? false
             let playable = (try? await track.load(.isPlayable)) ?? false
             let formats = (try? await track.load(.formatDescriptions)) ?? []
             let codec = formats.first.map { decodeFourCC(CMFormatDescriptionGetMediaSubType($0)) } ?? "?"
             if codec == "hev1" {
-                return "Codec hev1 non supportato su macOS"
+                return "hev1 codec not supported on macOS"
             }
             if !decodable {
-                return "Codec \(codec) non decodificabile su macOS"
+                return "\(codec) codec not decodable on macOS"
             }
             if !playable {
-                return "Traccia video \(codec) non riproducibile"
+                return "\(codec) video track not playable"
             }
             return nil
         } catch {
-            return "File video non leggibile"
+            return "Video file not readable"
         }
     }
 }

@@ -1082,8 +1082,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if candidatesCount <= 1 || consecutiveUnplayableSkips >= candidatesCount {
             consecutiveUnplayableSkips = 0
-            let detail = "\(title) — \(reason). Nessun altro video riproducibile."
-            remoteControl?.showAlert(title: "⚠️ Video non riproducibile", detail: detail, duration: 14)
+            let detail = "\(title) — \(reason). No other playable video."
+            remoteControl?.showAlert(title: "⚠️ Video not playable", detail: detail, duration: 14)
             renderer.overlay?.showOSD("⚠️ \(title): \(reason)", duration: 7)
             renderer.overlay?.openPicker()
             syncNowPlayingState()
@@ -1091,9 +1091,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let detail = "\(title) — \(reason) · Passo al video successivo"
-        remoteControl?.showAlert(title: "⚠️ Video non riproducibile (saltato)", detail: detail, duration: 12)
-        renderer.overlay?.showOSD("⚠️ Saltato: \(title) (\(reason))", duration: 5.5)
+        let detail = "\(title) — \(reason) · Skipping to next video"
+        remoteControl?.showAlert(title: "⚠️ Video not playable (skipped)", detail: detail, duration: 12)
+        renderer.overlay?.showOSD("⚠️ Skipped: \(title) (\(reason))", duration: 5.5)
         advanceAfterUnplayable(from: url)
     }
 
@@ -1126,10 +1126,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         consecutiveUnplayableSkips = 0
         remoteControl?.showAlert(
-            title: "⚠️ Video non riproducibile",
-            detail: "Tutti i video nella coda risultano non riproducibili su macOS.",
+            title: "⚠️ Video not playable",
+            detail: "All videos in the queue are unplayable on macOS.",
             duration: 14)
-        renderer.overlay?.showOSD("⚠️ Nessun video riproducibile in coda", duration: 7)
+        renderer.overlay?.showOSD("⚠️ No playable video in queue", duration: 7)
         renderer.overlay?.openPicker()
         syncNowPlayingState()
         remoteControl?.updateStatus(renderer: renderer)

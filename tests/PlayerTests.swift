@@ -160,8 +160,8 @@ struct TestRunner {
         try Data("bad".utf8).write(to: badClip)
         defer { UnplayableStore.clear(for: badClip) }
         check(UnplayableStore.reasonIfMarkedUnplayable(for: badClip) == nil, "unmarked clip returns nil")
-        UnplayableStore.markUnplayable(badClip, reason: "Codec hev1 non supportato")
-        check(UnplayableStore.reasonIfMarkedUnplayable(for: badClip) == "Codec hev1 non supportato", "marked clip persists reason")
+        UnplayableStore.markUnplayable(badClip, reason: "hev1 codec not supported")
+        check(UnplayableStore.reasonIfMarkedUnplayable(for: badClip) == "hev1 codec not supported", "marked clip persists reason")
         try Data("fixed longer file".utf8).write(to: badClip)
         check(UnplayableStore.reasonIfMarkedUnplayable(for: badClip) == nil, "modified file size auto-invalidates unplayable mark")
 

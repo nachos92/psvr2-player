@@ -283,7 +283,7 @@ final class VideoSource {
                 case .readyToPlay:
                     print("[video] item readyToPlay (dur=\(item.duration.isNumeric ? String(format: "%.1fs", item.duration.seconds) : "?"))")
                 case .failed:
-                    let msg = item.error?.localizedDescription ?? "Errore decodifica video"
+                    let msg = item.error?.localizedDescription ?? "Video decoding error"
                     print("[video] item FAILED: \(msg)")
                     DispatchQueue.main.async {
                         self?.onFailed?(msg)
@@ -427,8 +427,8 @@ final class VideoSource {
                 if codec == "hev1" || !decodable || !playable {
                     let isHev1 = (codec == "hev1")
                     let reason = isHev1
-                        ? "Codec hev1 non supportato su macOS"
-                        : (!decodable ? "Codec \(codec) non decodificabile su macOS" : "Traccia video \(codec) non riproducibile")
+                        ? "hev1 codec not supported on macOS"
+                        : (!decodable ? "\(codec) codec not decodable on macOS" : "\(codec) video track not playable")
                     print("[video] \(reason)")
                     if self.url.isFileURL {
                         print("[video]   tools/fix-hev1 \"\(self.url.path)\"")
