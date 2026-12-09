@@ -3,14 +3,13 @@
 ![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-blue)
 ![Swift](https://img.shields.io/badge/Swift%20%2B%20Metal-orange?logo=swift&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-green)
-[![Donate](https://img.shields.io/badge/donate-DonationAlerts-ff6b35)](https://www.donationalerts.com/r/andreygav90)
 
 Native 180°/360° video player for a PlayStation VR2 connected to a Mac
 (Apple Silicon) through Sony's official PC adapter (CFI-ZAA1). No kexts, no
 Sony software: macOS sees the headset as a regular 4000×2040@120 display,
 and head pose is read over USB via libusb.
 
-> 📘 **Documentazione Funzionale e Tecnica (IT)**: [`docs/DOCUMENTAZIONE_TECNICA_FUNZIONALE.md`](docs/DOCUMENTAZIONE_TECNICA_FUNZIONALE.md) — architettura C/Swift/Metal, controlli in-headset, bridge JSON con Paparazzi CLI/VR Manager, build e diagnostica.
+> 📘 **Technical & Functional Documentation**: [`docs/TECHNICAL_DOCS.md`](docs/TECHNICAL_DOCS.md) — C/Swift/Metal architecture, in-headset controls, external JSON bridge protocol, build, and diagnostics.
 
 Tested on: MacBook Air M4, macOS 15+, PSVR2 + PC adapter (DP cable + USB).
 
@@ -160,25 +159,14 @@ Debug: `P` pose prediction · `[`/`]` look-ahead bias · `T` measured/fixed look
 
 MIT — see [LICENSE](LICENSE).
 
+Originally based on **GAV PSVR2 Player** by Andrey Gerasimov (MIT).
+
 The PSVR2 protocol was reverse-engineered by the Monado driver authors
 (Jan Schmidt, Joel Valenciano, Beyley Cardellio and others); distortion
 formulas and protocol are ported from [Monado](https://gitlab.freedesktop.org/monado/monado)
 (BSL-1.0). Eye-tracking protocol and camera commands come from
 [PSVR2Toolkit](https://github.com/BnuuySolutions/PSVR2Toolkit) (MIT).
 Full third-party license texts: [THIRD-PARTY.md](THIRD-PARTY.md).
-
-## ☕ Support
-
-If this player made your day, you can support development:
-
-- [DonationAlerts](https://www.donationalerts.com/r/andreygav90) — card / SBP
-- Crypto:
-
-| Coin | Network | Address |
-|------|---------|---------|
-| BTC | Bitcoin | `bc1qmzh0mzrev4mx7aww57w5akt72c8gcxnsw96t9g` |
-| ETH — also USDT/USDC (ERC-20) and L2 (Arbitrum, Base) | Ethereum | `0xf036DE380BC42BabF07D89E69F7345824d20ea79` |
-| USDT (TRC-20) — also TRX | Tron | `TFNHZmXZu7CyMevFDmNWzJ8gdUXsXX3TWY` |
 
 ## What else the headset can do (exploration)
 
