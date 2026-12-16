@@ -136,10 +136,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         var calibration = [Float](repeating: 0, count: 8)
+        var haveHardwareCalibration = false
         let usbOK = psvr2_start() == 0
         if usbOK {
             print("[usb] PSVR2 connected, SLAM tracking started")
-            if psvr2_get_distortion_calibration(&calibration) != 0 {
+            if psvr2_get_distortion_calibration(&calibration) == 0 {
+                haveHardwareCalibration = true
+            } else {
                 calibration = [-0.09919293, 0, 0.09919293, 0, 1, 0, 1, 0]
             }
             print("[usb] Distortion calibration: \(calibration)")
@@ -167,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         do {
             renderer = try Renderer(device: device, config: PlaybackConfig(), calibration: calibration)
+            renderer.hasHardwareCalibration = haveHardwareCalibration
         } catch {
             showFatalErrorAndTerminate("Metal renderer initialization failed: \(error.localizedDescription)")
             return
@@ -578,7 +582,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 print("[usb] PSVR2 reconnected, SLAM tracking restarted")
                 if haveCalibration {
                     self.renderer.calibration = calibration
+                    self.renderer.hasHardwareCalibration = true
+                } else {
+                    self.renderer.hasHardwareCalibration = false
                 }
+                self.renderer.resetIPDTracking()
                 self.renderer.proximityEnabled = true
             }
         }

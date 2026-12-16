@@ -94,6 +94,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     var detection = PlaybackConfig.Detection()
     var hasManualFormatOverride = false
     var calibration: [Float]
+    var hasHardwareCalibration = false
+    private var calibrationRefreshInFlight = false
+    private var calibrationRefreshQueued = false
     var chromaticEnabled = true
     var scanlineEnabled = true
     var sharpnessMode: SharpnessMode = SharpnessStore.current
@@ -813,8 +816,42 @@ final class Renderer: NSObject, MTKViewDelegate {
             * simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
     }
 
+    func resetIPDTracking() {
+        lastReportedIPD = 0
+        pendingIPD = 0
+        pendingIPDSince = 0.0
+    }
+
+    // Asynchronously re-reads the headset's 8 optical distortion & lens-center parameters over USB
+    // on psvr2ControlQueue so the 120 Hz render thread never blocks, coalescing rapid IPD dial turns.
+    func refreshDistortionCalibration() {
+        if calibrationRefreshInFlight {
+            calibrationRefreshQueued = true
+            return
+        }
+        calibrationRefreshInFlight = true
+        psvr2ControlQueue.async { [weak self] in
+            var fresh = [Float](repeating: 0, count: 8)
+            let ok = psvr2_get_distortion_calibration(&fresh) == 0
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.calibrationRefreshInFlight = false
+                if ok {
+                    self.hasHardwareCalibration = true
+                    if fresh != self.calibration {
+                        self.calibration = fresh
+                        print("[usb] Distortion calibration refreshed: \(fresh)")
+                    }
+                }
+                if self.calibrationRefreshQueued {
+                    self.calibrationRefreshQueued = false
+                    self.refreshDistortionCalibration()
+                }
+            }
+        }
+    }
+
     private func updateProximity() {
-        guard proximityEnabled else { return }
         var prox: Int32 = 0
         var ipd: Int32 = 0
         guard psvr2_get_status(&prox, &ipd) == 0 else { return }
@@ -827,6 +864,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 currentIPDMm = ipd
                 pendingIPD = ipd
                 pendingIPDSince = now
+                if !hasHardwareCalibration {
+                    refreshDistortionCalibration()
+                }
             } else if ipd != pendingIPD {
                 pendingIPD = ipd
                 pendingIPDSince = now
@@ -835,8 +875,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                 currentIPDMm = ipd
                 overlay?.showOSD("↔ IPD: \(ipd) mm", duration: 1.8)
                 print("[usb] IPD dial: \(ipd) mm")
+                refreshDistortionCalibration()
             }
         }
+
+        guard proximityEnabled else { return }
 
         if raw != lastProxRaw {
             lastProxRaw = raw
