@@ -1071,6 +1071,7 @@ final class UIOverlay {
             buildControlButtons()
         }
         releaseMouse()
+        redrawSoon()
     }
 
     private func cursorCGPoint() -> CGPoint {

@@ -807,13 +807,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         return max(0.5, min(3.0, eff))
     }
 
-    // Anchor the panel in front of the current gaze (keeping the horizon)
+    // Anchor the panel centered on what is playing (world-space forward -Z), not following head movement
     func anchorPanel() {
-        let f = tracker.viewQuat.act(SIMD3<Float>(0, 0, -1))
-        let yaw = atan2(-f.x, -f.z)
-        let pitch = asin(max(-1, min(1, f.y)))
-        panelAnchor = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
-            * simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
+        panelAnchor = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     }
 
     func resetIPDTracking() {
@@ -1099,10 +1095,6 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         let panelInv: float4x4
         if overlay?.active == true {
-            let gaze = tracker.viewQuat.act(SIMD3<Float>(0, 0, -1))
-            if simd_dot(gaze, panelAnchor.act(SIMD3<Float>(0, 0, -1))) < 0.35 {
-                anchorPanel()
-            }
             panelInv = float4x4(panelAnchor.inverse)
         } else {
             panelInv = rot.transpose

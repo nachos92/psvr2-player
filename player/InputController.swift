@@ -48,6 +48,11 @@ enum KeyCode {
     static let escape: UInt16 = 53
     static let keypadPlus: UInt16 = 69
     static let keypadMinus: UInt16 = 78
+    static let keypad1: UInt16 = 83
+    static let keypad2: UInt16 = 84
+    static let keypad3: UInt16 = 85
+    static let keypad4: UInt16 = 86
+    static let keypad5: UInt16 = 87
     static let pageUp: UInt16 = 116
     static let pageDown: UInt16 = 121
     static let leftArrow: UInt16 = 123
@@ -116,12 +121,14 @@ final class PlayerView: MTKView {
             }
         case KeyCode.leftArrow:
             if event.modifierFlags.contains(.shift) {
+                r.overlay?.hide()
                 r.onPlayPrev?()
             } else {
                 seek(by: -15)
             }
         case KeyCode.rightArrow:
             if event.modifierFlags.contains(.shift) {
+                r.overlay?.hide()
                 r.onPlayNext?(false)
             } else {
                 seek(by: 15)
@@ -211,11 +218,11 @@ final class PlayerView: MTKView {
             r.onPlayPrev?()
         case KeyCode.pageDown:
             r.onPlayNext?(false)
-        case KeyCode.one: r.setRating(1)
-        case KeyCode.two: r.setRating(2)
-        case KeyCode.three: r.setRating(3)
-        case KeyCode.four: r.setRating(4)
-        case KeyCode.five: r.setRating(5)
+        case KeyCode.one, KeyCode.keypad1: r.setRating(1)
+        case KeyCode.two, KeyCode.keypad2: r.setRating(2)
+        case KeyCode.three, KeyCode.keypad3: r.setRating(3)
+        case KeyCode.four, KeyCode.keypad4: r.setRating(4)
+        case KeyCode.five, KeyCode.keypad5: r.setRating(5)
         default:
             break
         }

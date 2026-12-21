@@ -225,7 +225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.remoteControl?.updateStatus(renderer: self.renderer)
         }
         renderer.onStateSyncNeeded = { [weak self] in
-            self?.syncNowPlayingState()
+            guard let self else { return }
+            self.syncNowPlayingState()
+            if let r = self.renderer {
+                self.remoteControl?.updateStatus(renderer: r)
+            }
         }
 
         if vrScreen == nil {
